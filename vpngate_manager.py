@@ -95,6 +95,8 @@ maintain_nodes_lock = threading.Lock()
 auto_replenish_lock = threading.Lock()
 auto_replenish_in_progress = False
 last_auto_replenish_at = 0.0
+anti_disconnect_lock = threading.Lock()
+anti_disconnect_in_progress = False
 
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(exist_ok=True)
@@ -256,6 +258,10 @@ def get_state() -> dict[str, Any]:
     state.setdefault("location_lock_location", "")
     state.setdefault("location_lock_label", "")
     state.setdefault("residential_ip_lock_enabled", False)
+    state.setdefault("anti_disconnect_enabled", True)
+    state.setdefault("manual_disconnected", False)
+    state.setdefault("degraded_failover_active", False)
+    state.setdefault("degraded_failover_reason", "")
     
     # Pre-populate settings inputs in UI
     ui_cfg = load_ui_config()
@@ -1175,6 +1181,40 @@ def merge_fetched_candidate(existing: Optional[dict[str, Any]], candidate: dict[
             merged[key] = existing[key]
     return merged
 
+def merge_and_save_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    with lock:
+        active_node = None
+        current_nodes = read_json(NODES_FILE, [])
+        existing_by_id = {n.get("id"): n for n in current_nodes if n.get("id")}
+        if active_openvpn_node_id:
+            active_node = next((n for n in current_nodes if n.get("id") == active_openvpn_node_id), None)
+
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        if active_node:
+            merged.append(active_node)
+            seen_ids.add(active_node["id"])
+
+        for cand in candidates:
+            if cand["id"] not in seen_ids:
+                merged.append(merge_fetched_candidate(existing_by_id.get(cand["id"]), cand))
+                seen_ids.add(cand["id"])
+
+        if len(merged) > 1000:
+            merged = merged[:1000]
+
+        for n in merged:
+            config_path = Path(n["config_file"])
+            if not config_path.exists():
+                try:
+                    config_path.write_text(n["config_text"], encoding="utf-8")
+                except Exception:
+                    pass
+
+        write_json(NODES_FILE, merged)
+        return merged
+
 def find_auto_switch_candidates(nodes: list[dict[str, Any]], location_lock: dict[str, Any], residential_ip_lock: bool) -> tuple[list[dict[str, Any]], bool]:
     base_candidates = [
         n for n in nodes
@@ -1397,45 +1437,358 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         
     return list(updated_nodes_map.values())
 
-def auto_switch_node(attempt: int = 0) -> None:
-    if attempt >= 3:
-        print("[自动切换] 连续切换失败已达 3 次，停止切换以防止主线程死锁，将在后台重新加载节点...", flush=True)
-        return
-        
-    # Find the next best available node
+def try_connect_and_verify(node_id: str) -> bool:
+    try:
+        msg = connect_node(node_id, update_location_lock=False)
+        if "Already connecting" in msg:
+            return False
+        time.sleep(1)
+        res = check_proxy_health()
+        if res.get("ok"):
+            print(f"[防失联] 节点 {node_id} 成功连接且代理出口检测通过 (IP: {res.get('ip')}, 延迟: {res.get('latency_ms')} ms)", flush=True)
+            return True
+        else:
+            err = res.get("error", "出口测试失败")
+            print(f"[防失联] 节点 {node_id} OpenVPN 连通但本地代理连通性测试未通过: {err}，断开并测试下一个", flush=True)
+            with lock:
+                nodes = read_json(NODES_FILE, [])
+                for n in nodes:
+                    if n.get("id") == node_id:
+                        n["probe_status"] = "unavailable"
+                        n["probe_message"] = f"代理测试未通过: {err}"
+                        n["active"] = False
+                write_json(NODES_FILE, nodes)
+            stop_active_openvpn()
+            return False
+    except Exception as exc:
+        print(f"[防失联] 连接节点 {node_id} 发生异常: {exc}", flush=True)
+        stop_active_openvpn()
+        return False
+
+def try_recover_original_lock() -> bool:
+    state = get_state()
+    if not state.get("degraded_failover_active") or state.get("manual_disconnected"):
+        return False
+    
     location_lock = get_location_lock()
     residential_ip_lock = get_residential_ip_lock()
+    if not location_lock.get("enabled") and not residential_ip_lock:
+        set_state(degraded_failover_active=False, degraded_failover_reason="")
+        return False
+
     with lock:
         nodes = read_json(NODES_FILE, [])
-        candidates, relaxed_location = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock)
-        
-    if candidates:
-        next_node = candidates[0]
-        relax_note = "（锁定城市暂无可用节点，已放宽到同国家/地区）" if relaxed_location else ""
-        msg = f"当前连接已失效或代理连通性检测失败，正在自动切换至最佳备用节点: {next_node['id']}{relax_note}"
-        print(f"[自动切换] {msg}", flush=True)
-        log_to_json("INFO", "VPN", msg)
+        cands, _ = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock)
+    
+    if cands:
+        target = cands[0]
+        if target.get("id") == active_openvpn_node_id:
+            set_state(degraded_failover_active=False, degraded_failover_reason="")
+            return True
+        print(f"[防失联平滑回切] 发现原锁定条件的优质节点已恢复: {target['id']}，正在自动回切...", flush=True)
+        if try_connect_and_verify(target["id"]):
+            set_state(degraded_failover_active=False, degraded_failover_reason="")
+            log_to_json("INFO", "Failover", f"防失联回切成功: 已自动恢复至锁定节点 {target['id']}")
+            return True
+    return False
+
+def trigger_anti_disconnect_failover(reason: str = "") -> None:
+    global anti_disconnect_in_progress
+    state = get_state()
+    if state.get("manual_disconnected"):
+        print(f"[防失联] 用户手动已断开，忽略触发 ({reason})", flush=True)
+        return
+    if not state.get("anti_disconnect_enabled", True):
+        print(f"[防失联] 防失联策略已禁用，忽略触发 ({reason})", flush=True)
+        return
+
+    with anti_disconnect_lock:
+        if anti_disconnect_in_progress:
+            print(f"[防失联] 已有防失联任务在执行中，跳过重复触发 ({reason})", flush=True)
+            return
+        anti_disconnect_in_progress = True
+
+    def failover_worker() -> None:
+        global anti_disconnect_in_progress
         try:
-            connect_node(next_node["id"], update_location_lock=False)
+            run_anti_disconnect_engine(reason)
         except Exception as e:
-            err_msg = f"切换到备用节点 {next_node['id']} 失败: {e}，将尝试下一个..."
-            print(f"[自动切换] {err_msg}", flush=True)
-            log_to_json("WARNING", "VPN", err_msg)
-            auto_switch_node(attempt + 1)
-    else:
-        msg = "没有可用的备选节点，将自动断开并清理当前连接状态，同时在后台异步获取新节点..."
-        print(f"[自动切换] {msg}", flush=True)
-        log_to_json("WARNING", "VPN", msg)
-        stop_active_openvpn()
+            print(f"[防失联] 执行出现未捕获异常: {e}", flush=True)
+            log_to_json("ERROR", "Failover", f"防失联执行异常: {e}")
+        finally:
+            with anti_disconnect_lock:
+                anti_disconnect_in_progress = False
+
+    threading.Thread(target=failover_worker, daemon=True).start()
+
+def run_anti_disconnect_engine(reason: str = "") -> None:
+    print(f"[防失联] 触发防失联守护引擎 (原因: {reason})", flush=True)
+    log_to_json("INFO", "Failover", f"触发防失联引擎: {reason}")
+    attempt_round = 0
+
+    while True:
+        attempt_round += 1
+        state = get_state()
+        if state.get("manual_disconnected"):
+            print("[防失联] 当前处于手动断开状态，停止自动重连", flush=True)
+            set_state(last_check_message="已手动断开，防失联重连已暂停")
+            break
+        if not state.get("anti_disconnect_enabled", True):
+            print("[防失联] 防失联策略已关闭", flush=True)
+            break
+
+        location_lock = get_location_lock()
+        residential_ip_lock = get_residential_ip_lock()
+        loc_enabled = location_lock.get("enabled", False)
+        res_enabled = residential_ip_lock
+        loc_label = location_lock.get("label") or location_lock.get("country") or "当前地区"
+
+        print(f"[防失联] >>> 开始第 {attempt_round} 轮测试与重连 (锁定地区: {loc_label if loc_enabled else '未开启'}, 固定住宅: {res_enabled}) <<<", flush=True)
+
+        # -----------------------------------------------------------------
+        # STAGE 1: 测试本地现有列表中符合【锁定地区 + 锁定住宅】的节点，有效就连接
+        # -----------------------------------------------------------------
+        set_state(last_check_message="[防失联] 阶段1: 正在测试本地列表中符合锁定条件的节点...")
+
         with lock:
             nodes = read_json(NODES_FILE, [])
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, nodes)
-        set_state(active_openvpn_node_id="", last_check_message="没有可用的备选节点，已断开")
-        
-        if not schedule_auto_replenish("no_available_candidate"):
-            set_state(last_check_message="没有可用的备选节点，已跳过重复后台拉取")
+            avail_cands, relaxed_loc = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock)
+
+        connected = False
+        for cand in avail_cands:
+            print(f"[防失联 阶段1.1] 尝试连接本地已就绪候选节点: {cand['id']}", flush=True)
+            if try_connect_and_verify(cand["id"]):
+                connected = True
+                set_state(degraded_failover_active=False, degraded_failover_reason="")
+                log_to_json("INFO", "Failover", f"防失联成功: 已连接本地就绪节点 {cand['id']}")
+                break
+
+        if connected:
+            break
+
+        if loc_enabled or res_enabled:
+            with lock:
+                nodes = read_json(NODES_FILE, [])
+                local_to_test = [
+                    n for n in nodes
+                    if not n.get("active")
+                    and n.get("probe_status") != "available"
+                    and node_matches_location_lock(n, location_lock, strict_location=False)
+                ]
+                if res_enabled:
+                    local_to_test = [
+                        n for n in local_to_test
+                        if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
+                    ]
+                local_to_test.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                batch_ids = [n["id"] for n in local_to_test[:15]]
+
+            if batch_ids:
+                print(f"[防失联 阶段1.2] 本地并发测试 {len(batch_ids)} 个匹配地区/住宅潜力的节点: {batch_ids[:5]}...", flush=True)
+                set_state(last_check_message=f"[防失联] 阶段1: 正在并发测试本地 {len(batch_ids)} 个候选节点...")
+                test_multiple_nodes(batch_ids)
+
+                with lock:
+                    nodes = read_json(NODES_FILE, [])
+                    tested_cands, _ = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock)
+
+                for cand in tested_cands:
+                    print(f"[防失联 阶段1.2] 尝试连接刚测活的候选节点: {cand['id']}", flush=True)
+                    if try_connect_and_verify(cand["id"]):
+                        connected = True
+                        set_state(degraded_failover_active=False, degraded_failover_reason="")
+                        log_to_json("INFO", "Failover", f"防失联成功: 已连接本地新测活节点 {cand['id']}")
+                        break
+
+        if connected:
+            break
+
+        # -----------------------------------------------------------------
+        # STAGE 2: 无效就更新节点再测试连接 (锁定地区/锁定住宅)
+        # -----------------------------------------------------------------
+        print("[防失联] 阶段1本地节点未测出可用，进入阶段2: 在线更新节点并针对锁定条件测试...", flush=True)
+        set_state(last_check_message="[防失联] 阶段2: 正在从官方 API 拉取最新节点并定向测试...")
+
+        fetched = False
+        try:
+            candidates = fetch_candidates()
+            if candidates:
+                merge_and_save_candidates(candidates)
+                fetched = True
+        except Exception as exc:
+            print(f"[防失联 阶段2] 在线拉取节点失败: {exc}", flush=True)
+            vpn_utils.check_and_fix_dns()
+
+        if fetched:
+            with lock:
+                nodes = read_json(NODES_FILE, [])
+                fresh_to_test = [
+                    n for n in nodes
+                    if not n.get("active")
+                    and n.get("probe_status") != "available"
+                    and node_matches_location_lock(n, location_lock, strict_location=False)
+                ]
+                if res_enabled:
+                    fresh_to_test = [
+                        n for n in fresh_to_test
+                        if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
+                    ]
+                fresh_to_test.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                batch_ids = [n["id"] for n in fresh_to_test[:20]]
+
+            if batch_ids:
+                print(f"[防失联 阶段2] 针对锁定条件并发测试更新后的 {len(batch_ids)} 个节点: {batch_ids[:5]}...", flush=True)
+                set_state(last_check_message=f"[防失联] 阶段2: 正在并发测试更新后的 {len(batch_ids)} 个锁定候选节点...")
+                test_multiple_nodes(batch_ids)
+
+                with lock:
+                    nodes = read_json(NODES_FILE, [])
+                    tested_cands, _ = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock)
+
+                for cand in tested_cands:
+                    print(f"[防失联 阶段2] 尝试连接更新后测活的候选节点: {cand['id']}", flush=True)
+                    if try_connect_and_verify(cand["id"]):
+                        connected = True
+                        set_state(degraded_failover_active=False, degraded_failover_reason="")
+                        log_to_json("INFO", "Failover", f"防失联成功: 已连接在线更新后的节点 {cand['id']}")
+                        break
+
+        if connected:
+            break
+
+        # -----------------------------------------------------------------
+        # STAGE 3: 还是没有就放开代理+住宅节点一起测试直到连接上
+        # -----------------------------------------------------------------
+        print("[防失联] 阶段2更新后依然无可用住宅节点，进入阶段3: 放开代理+住宅节点一起测试...", flush=True)
+        log_to_json("WARNING", "Failover", "锁定住宅节点暂不可用，放开住宅限制（机房代理+住宅均可）并发测试")
+
+        # 3.1 保持锁定地区不变，放开住宅限制（机房代理 + 住宅节点均可）
+        if loc_enabled or res_enabled:
+            set_state(last_check_message="[防失联] 阶段3: 锁定住宅暂不可用，正在测试该地区机房代理与住宅节点...")
+            with lock:
+                nodes = read_json(NODES_FILE, [])
+                relaxed_res_cands, _ = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock=False)
+
+            for cand in relaxed_res_cands:
+                print(f"[防失联 阶段3.1] 尝试连接同地区机房/代理可用节点: {cand['id']}", flush=True)
+                if try_connect_and_verify(cand["id"]):
+                    connected = True
+                    set_state(
+                        degraded_failover_active=True,
+                        degraded_failover_reason=f"锁定地区住宅节点暂无可用，已降级连接同地区机房代理节点 ({cand['id']}) 以防失联"
+                    )
+                    log_to_json("INFO", "Failover", f"防失联降级成功: 已连接同地区机房代理节点 {cand['id']}")
+                    break
+
+            if not connected:
+                with lock:
+                    nodes = read_json(NODES_FILE, [])
+                    loc_untested = [
+                        n for n in nodes
+                        if not n.get("active")
+                        and n.get("probe_status") != "available"
+                        and node_matches_location_lock(n, location_lock, strict_location=False)
+                    ]
+                    loc_untested.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                    batch_ids = [n["id"] for n in loc_untested[:15]]
+
+                if batch_ids:
+                    print(f"[防失联 阶段3.1] 并发测试同地区 {len(batch_ids)} 个普通机房/代理节点...", flush=True)
+                    set_state(last_check_message=f"[防失联] 阶段3: 正在并发测试同地区 {len(batch_ids)} 个普通节点...")
+                    test_multiple_nodes(batch_ids)
+
+                    with lock:
+                        nodes = read_json(NODES_FILE, [])
+                        relaxed_res_cands, _ = find_auto_switch_candidates(nodes, location_lock, residential_ip_lock=False)
+
+                    for cand in relaxed_res_cands:
+                        print(f"[防失联 阶段3.1] 尝试连接新测活的同地区节点: {cand['id']}", flush=True)
+                        if try_connect_and_verify(cand["id"]):
+                            connected = True
+                            set_state(
+                                degraded_failover_active=True,
+                                degraded_failover_reason=f"锁定地区住宅节点暂无可用，已降级连接同地区节点 ({cand['id']}) 以防失联"
+                            )
+                            log_to_json("INFO", "Failover", f"防失联降级成功: 已连接同地区测活节点 {cand['id']}")
+                            break
+
+        if connected:
+            break
+
+        # 3.2 该地区也无任何可用节点，放开地区限制，全局测试优质节点（机房代理 + 住宅均可）
+        print("[防失联] 该地区全部节点均不可用，进入阶段3.2: 放开地区与住宅限制，全局并发测试...", flush=True)
+        set_state(last_check_message="[防失联] 阶段3: 正在全局节点池中并发测试（代理+住宅）以防失联...")
+        log_to_json("WARNING", "Failover", "该地区无可用节点，放开地区限制进行全局测活")
+
+        with lock:
+            nodes = read_json(NODES_FILE, [])
+            global_cands = [
+                n for n in nodes
+                if n.get("probe_status") == "available" and not n.get("active")
+            ]
+            global_cands.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+
+        for cand in global_cands:
+            print(f"[防失联 阶段3.2] 尝试连接全局可用备用节点: {cand['id']}", flush=True)
+            if try_connect_and_verify(cand["id"]):
+                connected = True
+                set_state(
+                    degraded_failover_active=True,
+                    degraded_failover_reason=f"锁定地区节点全部不可用，已全局降级连接优质备用节点 ({cand['id']}) 以防失联"
+                )
+                log_to_json("INFO", "Failover", f"防失联全局降级成功: 已连接备用节点 {cand['id']}")
+                break
+
+        if connected:
+            break
+
+        # 全局也没有现成的 available 节点，从全局未测试节点中选一批优质节点并发测试
+        with lock:
+            nodes = read_json(NODES_FILE, [])
+            global_untested = [
+                n for n in nodes
+                if not n.get("active") and n.get("probe_status") != "available"
+            ]
+            global_untested.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+            batch_ids = [n["id"] for n in global_untested[:20]]
+
+        if batch_ids:
+            print(f"[防失联 阶段3.2] 全局并发测试前 {len(batch_ids)} 个高分节点: {batch_ids[:5]}...", flush=True)
+            set_state(last_check_message=f"[防失联] 阶段3: 正在全局测试 {len(batch_ids)} 个优质节点...")
+            test_multiple_nodes(batch_ids)
+
+            with lock:
+                nodes = read_json(NODES_FILE, [])
+                global_cands = [
+                    n for n in nodes
+                    if n.get("probe_status") == "available" and not n.get("active")
+                ]
+                global_cands.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+
+            for cand in global_cands:
+                print(f"[防失联 阶段3.2] 尝试连接全局测活节点: {cand['id']}", flush=True)
+                if try_connect_and_verify(cand["id"]):
+                    connected = True
+                    set_state(
+                        degraded_failover_active=True,
+                        degraded_failover_reason=f"锁定地区节点不可用，已全局降级连接备用节点 ({cand['id']}) 以防失联"
+                    )
+                    log_to_json("INFO", "Failover", f"防失联全局降级成功: 已连接测活节点 {cand['id']}")
+                    break
+
+        if connected:
+            break
+
+        # -----------------------------------------------------------------
+        # STAGE 3.3: 依然没有连接上，持续重试直到连接上
+        # -----------------------------------------------------------------
+        wait_sec = 10
+        print(f"[防失联] 本轮多阶段探测均未成功建立连接，休眠 {wait_sec} 秒后重新从 API 拉取并重试，直到连接上...", flush=True)
+        set_state(last_check_message=f"[防失联] 本轮未找到可用节点，{wait_sec} 秒后继续重试直到连接上...")
+        time.sleep(wait_sec)
+
+def auto_switch_node(attempt: int = 0) -> None:
+    trigger_anti_disconnect_failover("auto_switch_node")
 
 def connect_node(node_id: str, update_location_lock: bool = False) -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting
@@ -1595,41 +1948,7 @@ def maintain_valid_nodes(force: bool = False) -> str:
                 )
             )
 
-        with lock:
-            active_node = None
-            existing_by_id = {}
-            if active_openvpn_node_id:
-                current_nodes = read_json(NODES_FILE, [])
-                existing_by_id = {n.get("id"): n for n in current_nodes if n.get("id")}
-                active_node = next((n for n in current_nodes if n.get("id") == active_openvpn_node_id), None)
-            else:
-                current_nodes = read_json(NODES_FILE, [])
-                existing_by_id = {n.get("id"): n for n in current_nodes if n.get("id")}
-                
-            merged: list[dict[str, Any]] = []
-            seen_ids: set[str] = set()
-            
-            if active_node:
-                merged.append(active_node)
-                seen_ids.add(active_node["id"])
-                
-            for cand in candidates:
-                if cand["id"] not in seen_ids:
-                    merged.append(merge_fetched_candidate(existing_by_id.get(cand["id"]), cand))
-                    seen_ids.add(cand["id"])
-                    
-            if len(merged) > 1000:
-                merged = merged[:1000]
-                
-            for n in merged:
-                config_path = Path(n["config_file"])
-                if not config_path.exists():
-                    try:
-                        config_path.write_text(n["config_text"], encoding="utf-8")
-                    except Exception:
-                        pass
-                        
-            write_json(NODES_FILE, merged)
+        merged = merge_and_save_candidates(candidates)
 
         # Test the first 10 non-active nodes from the new list
         with lock:
@@ -1700,6 +2019,8 @@ def collector_loop() -> None:
             res = maintain_valid_nodes(force=False)
             if "没有拉取到新节点" not in res:
                 success = True
+            if active_openvpn_running() and active_openvpn_node_id:
+                try_recover_original_lock()
         except Exception as exc:
             set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
             
@@ -2794,6 +3115,10 @@ INDEX_HTML = r"""<!doctype html>
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 11c1.657 0 3-1.343 3-3S13.657 5 12 5 9 6.343 9 8s1.343 3 3 3z" /><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.5c0 5.25-7.5 12-7.5 12s-7.5-6.75-7.5-12a7.5 7.5 0 1115 0z" /></svg>
       锁定位置
     </button>
+    <button id="anti_disconnect_toggle" class="btn-primary" style="background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.3); color: #34d399; max-width: 176px; white-space: nowrap;" title="防失联策略：断连先测锁定地区/住宅，无效更新节点重试，仍无可用放开代理+住宅并发测试直到连上">
+      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
+      防失联保护
+    </button>
     <button id="refresh" class="btn-primary" style="background: var(--success-gradient);">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>
       更新节点
@@ -3211,11 +3536,24 @@ function renderLocationLockButton(activeNode) {
   btn.innerHTML = `${enabled ? lockIcon : pinIcon}${enabled ? `已锁定 ${esc(shortLabel || "位置")}` : "锁定位置"}`;
 }
 
+function renderAntiDisconnectButton() {
+  const btn = $("anti_disconnect_toggle");
+  if (!btn) return;
+  const enabled = state.anti_disconnect_enabled !== false;
+  const shieldIcon = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>`;
+  btn.style.background = enabled ? "rgba(16, 185, 129, 0.15)" : "rgba(255, 255, 255, 0.08)";
+  btn.style.border = enabled ? "1px solid rgba(16, 185, 129, 0.3)" : "1px solid var(--border-color)";
+  btn.style.color = enabled ? "#34d399" : "var(--text-secondary)";
+  btn.title = enabled ? "防失联保护已开启：断连先测锁定条件，无效更新节点重试，仍无可用放开代理+住宅并发测活直到连上" : "防失联保护已关闭，点击开启";
+  btn.innerHTML = `${shieldIcon}${enabled ? "防失联: 开启" : "防失联: 关闭"}`;
+}
+
 function render(){
   const activeNodeId = state.active_openvpn_node_id;
   const activeNode = nodes.find(n => n.active || n.id === activeNodeId);
   renderResidentialIpLockButton();
   renderLocationLockButton(activeNode);
+  renderAntiDisconnectButton();
   
   // Render separated Active Node Card
   const activeCardContainer = $("active_node_card");
@@ -3242,7 +3580,14 @@ function render(){
     const latencyClass = getLatencyClass(activeNode.latency_ms);
     const latencyText = activeNode.latency_ms ? `<span class="latency-val ${latencyClass}">${activeNode.latency_ms} ms</span>` : "-";
     const displayLocation = activeNode.location || translateCountry(activeNode.country) || "-";
+    const degradedHtml = state.degraded_failover_active ? `
+      <div style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; color: #f59e0b; font-size: 13px;">
+        <span>⚠️</span>
+        <div><strong>防失联降级保护中:</strong> ${esc(state.degraded_failover_reason || "当前锁定规则节点不可用，已临时放开限制连接备用节点维持在线。后台将持续探测原规则节点，恢复后自动切回。")}</div>
+      </div>
+    ` : '';
     activeCardContainer.innerHTML = `
+      ${degradedHtml}
       <div class="active-card">
         <div class="active-card-info">
           <div class="stat-icon-wrapper" style="background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.3); width: 48px; height: 48px; border-radius: 12px;">
@@ -3663,6 +4008,31 @@ $("location_lock").onclick=async()=>{
   }
 };
 
+$("anti_disconnect_toggle").onclick=async()=>{
+  const current = state.anti_disconnect_enabled !== false;
+  const enable = !current;
+  const btn = $("anti_disconnect_toggle");
+  btn.disabled = true;
+  try {
+    const response = await fetch("./api/toggle_anti_disconnect", {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({enabled: enable})
+    });
+    const result = await response.json();
+    if (!result.ok) {
+      alert(result.error || "防失联设置失败");
+      return;
+    }
+    state.anti_disconnect_enabled = enable;
+    renderAntiDisconnectButton();
+  } catch(e) {
+    alert("防失联请求失败");
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 $("refresh").onclick=async()=>{ 
   $("refresh").disabled=true; 
   $("refresh").textContent="正在后台更新..."; 
@@ -3915,12 +4285,25 @@ def check_proxy_health() -> dict[str, Any]:
         return {"ok": False, "error": f"出口连接测试异常: {e}"}
 
 def background_proxy_checker() -> None:
-    time.sleep(2)
+    time.sleep(30)
     while True:
         try:
             if is_connecting:
                 time.sleep(5)
                 continue
+
+            state = get_state()
+            anti_disc_enabled = bool(state.get("anti_disconnect_enabled", True))
+            manual_disc = bool(state.get("manual_disconnected", False))
+
+            if anti_disc_enabled and not manual_disc and not active_openvpn_running():
+                print("[代理守护] 检测到当前没有活动的 VPN 连接，触发防失联守护引擎...", flush=True)
+                trigger_anti_disconnect_failover("watchdog_no_active_connection")
+                time.sleep(10)
+                continue
+
+            if active_openvpn_running() and active_openvpn_node_id:
+                try_recover_original_lock()
 
             res = check_proxy_health()
             if res["ok"]:
@@ -3953,7 +4336,7 @@ def background_proxy_checker() -> None:
                             active_node["probe_status"] = "unavailable"
                             write_json(NODES_FILE, nodes)
                     
-                    auto_switch_node()
+                    trigger_anti_disconnect_failover(f"proxy_health_failed: {error_msg}")
         except Exception as e:
             print(f"[错误] 代理后台检测发生异常: {e}", flush=True)
             log_to_json("ERROR", "Proxy", f"检测守护线程发生异常: {e}")
@@ -4324,15 +4707,31 @@ class Handler(BaseHTTPRequestHandler):
                 global last_active_ping_time, last_active_latency
                 last_active_ping_time = 0.0
                 last_active_latency = 0
-                set_state(active_openvpn_node_id="", last_check_message="手动断开连接", active_node_latency="无活动连接")
+                set_state(active_openvpn_node_id="", last_check_message="手动断开连接", active_node_latency="无活动连接", manual_disconnected=True)
                 self.send_json({"ok": True})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/connect":
             try:
+                set_state(manual_disconnected=False)
                 length = parse_int(self.headers.get("Content-Length"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 self.send_json({"ok": True, "message": connect_node(str(payload.get("id") or ""), update_location_lock=True)})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/toggle_anti_disconnect":
+            try:
+                length = parse_int(self.headers.get("Content-Length"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length > 0 else {}
+                current = bool(get_state().get("anti_disconnect_enabled", True))
+                enabled = bool(payload.get("enabled", not current))
+                set_state(
+                    anti_disconnect_enabled=enabled,
+                    last_check_message="已开启防失联保护策略" if enabled else "已关闭防失联保护策略",
+                )
+                if enabled and not active_openvpn_running() and not get_state().get("manual_disconnected"):
+                    trigger_anti_disconnect_failover("user_enabled_anti_disconnect")
+                self.send_json({"ok": True, "anti_disconnect_enabled": enabled})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_node":
@@ -4417,6 +4816,10 @@ def main() -> None:
             "location_lock_location": previous_state.get("location_lock_location", ""),
             "location_lock_label": previous_state.get("location_lock_label", ""),
             "residential_ip_lock_enabled": bool(previous_state.get("residential_ip_lock_enabled")),
+            "anti_disconnect_enabled": bool(previous_state.get("anti_disconnect_enabled", True)),
+            "degraded_failover_active": False,
+            "degraded_failover_reason": "",
+            "manual_disconnected": False,
         },
     )
     threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), daemon=True).start()
