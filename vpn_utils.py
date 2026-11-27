@@ -231,7 +231,7 @@ def get_physical_interface() -> Optional[str]:
         pass
     return None
 
-def tcp_latency_ms(host: str, port: int, dev: Optional[str] = None, timeout: float = 1.5) -> int:
+def tcp_latency_ms(host: str, port: int, dev: Optional[str] = None, timeout: float = 2.5) -> int:
     started = time.time()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -274,7 +274,7 @@ def ping_latency_ms(host: str, port: int, fallback_ping: int = 0, proto: str = "
 
     # 2. Try TCP latency check (skip for UDP-only nodes to avoid wasted timeout)
     if proto.lower() != "udp" and port > 0:
-        tcp_val = tcp_latency_ms(host, port, dev, timeout=1.5)
+        tcp_val = tcp_latency_ms(host, port, dev, timeout=2.5)
         if tcp_val > 0:
             return tcp_val
 
@@ -381,7 +381,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.urlopen(request, timeout=6) as response:
                 data = json.loads(response.read().decode("utf-8", errors="replace"))
                 for item in data:
                     if item.get("status") != "success":

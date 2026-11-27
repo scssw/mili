@@ -835,17 +835,17 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--pull-filter",
             "ignore",
             "ifconfig-ipv6",
+            "--route-delay",
+            "2",
             "--connect-retry-max",
             "1",
             "--connect-timeout",
-            "8",
+            "15",
             "--auth-user-pass",
             str(AUTH_FILE),
             "--auth-nocache",
         ]
     )
-    if not route_nopull:
-        command.extend(["--route-delay", "2"])
     
     version = get_openvpn_version()
     if version >= 2.5:
@@ -946,7 +946,7 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     message = "OpenVPN did not complete initialization."
     while time.time() - started < limit:
         try:
-            line = lines.get(timeout=0.2)
+            line = lines.get(timeout=0.5)
         except queue.Empty:
             if process.poll() is not None:
                 break
@@ -1285,45 +1285,31 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         fallback_ping = parse_int(node.get("ping"))
         proto = str(node.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
 
-    latency = 0
-    ok = False
-    message = ""
-    if proto == "tcp" and p > 0:
-        tcp_ms = vpn_utils.tcp_latency_ms(h, p, vpn_utils.get_physical_interface(), timeout=1.5)
-        if tcp_ms <= 0:
-            message = "TCP 端口不可达 (快速检测失败)"
-        else:
-            latency = tcp_ms
+    temp_path = Path(config_file)
+    try:
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        temp_path.write_text(config_text, encoding="utf-8")
+    except Exception as e:
+        raise RuntimeError(f"Failed to write temp config file: {e}")
 
-    if not message:
-        temp_path = Path(config_file)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception as e:
-            raise RuntimeError(f"Failed to write temp config file: {e}")
+    lat_box = [0]
+    lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
+    lat_thread.start()
 
-        lat_box = [latency]
-        lat_thread = None
-        if latency <= 0:
-            lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
-            lat_thread.start()
+    idx = get_free_test_index()
+    try:
+        ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
+    finally:
+        release_test_index(idx)
 
-        idx = get_free_test_index()
-        try:
-            ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=8, dev=f"tun{idx}")
-        finally:
-            release_test_index(idx)
+    lat_thread.join(timeout=1.5)
+    latency = lat_box[0]
 
-        if lat_thread is not None:
-            lat_thread.join(timeout=1.5)
-        latency = lat_box[0]
-
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except Exception:
-            pass
+    try:
+        if temp_path.exists():
+            temp_path.unlink()
+    except Exception:
+        pass
 
     temp_node = {
         "id": node_id,
@@ -1378,42 +1364,28 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         fallback_ping = parse_int(n_info.get("ping"))
         proto = str(n_info.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
 
-        latency = 0
-        ok = False
-        message = ""
-        if proto == "tcp" and p > 0:
-            tcp_ms = vpn_utils.tcp_latency_ms(h, p, vpn_utils.get_physical_interface(), timeout=1.5)
-            if tcp_ms <= 0:
-                message = "TCP 端口不可达 (快速检测失败)"
-            else:
-                latency = tcp_ms
+        temp_path = Path(config_file)
+        try:
+            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+            temp_path.write_text(config_text, encoding="utf-8")
+        except Exception:
+            pass
 
-        if not message:
-            temp_path = Path(config_file)
-            try:
-                CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-                temp_path.write_text(config_text, encoding="utf-8")
-            except Exception:
-                pass
+        lat_box = [0]
+        lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
+        lat_thread.start()
 
-            lat_box = [latency]
-            lat_thread = None
-            if latency <= 0:
-                lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
-                lat_thread.start()
+        dev_name = f"tun{idx + 1}"
+        ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
 
-            dev_name = f"tun{idx + 1}"
-            ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=8, dev=dev_name)
+        lat_thread.join(timeout=1.5)
+        latency = lat_box[0]
 
-            if lat_thread is not None:
-                lat_thread.join(timeout=1.5)
-            latency = lat_box[0]
-
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except Exception:
+            pass
             
         return {
             "id": node_id,
@@ -1470,12 +1442,13 @@ def try_connect_and_verify(node_id: str) -> bool:
         msg = connect_node(node_id, update_location_lock=False)
         if "Already connecting" in msg:
             return False
-        st = get_state()
-        if st.get("proxy_ok"):
-            print(f"[防失联] 节点 {node_id} 成功连接且代理出口检测通过 (IP: {st.get('proxy_ip')}, 延迟: {st.get('proxy_latency_ms')} ms)", flush=True)
+        time.sleep(1)
+        res = check_proxy_health()
+        if res.get("ok"):
+            print(f"[防失联] 节点 {node_id} 成功连接且代理出口检测通过 (IP: {res.get('ip')}, 延迟: {res.get('latency_ms')} ms)", flush=True)
             return True
         else:
-            err = st.get("proxy_error") or "出口测试失败"
+            err = res.get("error", "出口测试失败")
             print(f"[防失联] 节点 {node_id} OpenVPN 连通但本地代理连通性测试未通过: {err}，断开并测试下一个", flush=True)
             with lock:
                 nodes = read_json(NODES_FILE, [])
@@ -1846,7 +1819,7 @@ def connect_node(node_id: str, update_location_lock: bool = False) -> str:
             raise RuntimeError(f"Failed to write configuration: {e}")
 
         set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
-        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True, timeout=15)
+        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
         if not ok or process is None:
             try:
                 if config_path.exists():
@@ -4279,10 +4252,10 @@ def check_proxy_health() -> dict[str, Any]:
         "-w", "\n%{time_total} %{http_code}",
         "-x", f"socks5h://127.0.0.1:{LOCAL_PROXY_PORT}",
         "http://ip.sb",
-        "--max-time", "3"
+        "--max-time", "5"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
         if res.returncode == 0:
             lines = res.stdout.strip().splitlines()
             if len(lines) >= 2:
@@ -4296,7 +4269,7 @@ def check_proxy_health() -> dict[str, Any]:
         
         # 如果 ip.sb 失败，使用备用地址 http://api.ipify.org
         cmd[7] = "http://api.ipify.org"
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
         if res.returncode == 0:
             lines = res.stdout.strip().splitlines()
             if len(lines) >= 2:
@@ -4313,7 +4286,7 @@ def check_proxy_health() -> dict[str, Any]:
         return {"ok": False, "error": f"出口连接测试异常: {e}"}
 
 def background_proxy_checker() -> None:
-    time.sleep(10)
+    time.sleep(30)
     while True:
         try:
             if is_connecting:
@@ -4368,7 +4341,7 @@ def background_proxy_checker() -> None:
         except Exception as e:
             print(f"[错误] 代理后台检测发生异常: {e}", flush=True)
             log_to_json("ERROR", "Proxy", f"检测守护线程发生异常: {e}")
-        time.sleep(15)
+        time.sleep(30)
 
 def active_node_pinger() -> None:
     global active_openvpn_node_id, is_connecting
