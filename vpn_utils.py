@@ -231,11 +231,11 @@ def get_physical_interface() -> Optional[str]:
         pass
     return None
 
-def tcp_latency_ms(host: str, port: int, dev: Optional[str] = None) -> int:
+def tcp_latency_ms(host: str, port: int, dev: Optional[str] = None, timeout: float = 1.5) -> int:
     started = time.time()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.settimeout(5)
+        s.settimeout(timeout)
         if dev:
             try:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8"))
@@ -251,37 +251,17 @@ def tcp_latency_ms(host: str, port: int, dev: Optional[str] = None) -> int:
         except Exception:
             pass
 
-def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
+def ping_latency_ms(host: str, port: int, fallback_ping: int = 0, proto: str = "") -> int:
     dev = get_physical_interface()
-    # 1. Try ping with interface binding
-    if dev:
-        try:
-            cmd = ["ping", "-c", "1", "-W", "2", "-I", dev, host]
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=2
-            )
-            if res.returncode == 0:
-                match = re.search(r"time=([\d.]+)\s*ms", res.stdout)
-                if match:
-                    val = int(float(match.group(1)))
-                    if val > 0:
-                        return val
-        except Exception:
-            pass
-
-    # 2. Try ping without interface binding
+    # 1. Try ping (bind to physical interface if available)
     try:
-        cmd = ["ping", "-c", "1", "-W", "2", host]
+        cmd = ["ping", "-c", "1", "-W", "1", "-I", dev, host] if dev else ["ping", "-c", "1", "-W", "1", host]
         res = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=2
+            timeout=1.5
         )
         if res.returncode == 0:
             match = re.search(r"time=([\d.]+)\s*ms", res.stdout)
@@ -292,12 +272,13 @@ def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
     except Exception:
         pass
 
-    # 3. Try TCP latency check
-    tcp_val = tcp_latency_ms(host, port, dev)
-    if tcp_val > 0:
-        return tcp_val
+    # 2. Try TCP latency check (skip for UDP-only nodes to avoid wasted timeout)
+    if proto.lower() != "udp" and port > 0:
+        tcp_val = tcp_latency_ms(host, port, dev, timeout=1.5)
+        if tcp_val > 0:
+            return tcp_val
 
-    # 4. Fallback
+    # 3. Fallback
     if fallback_ping > 0:
         return fallback_ping
     return 0

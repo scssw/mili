@@ -835,17 +835,17 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--pull-filter",
             "ignore",
             "ifconfig-ipv6",
-            "--route-delay",
-            "2",
             "--connect-retry-max",
             "1",
             "--connect-timeout",
-            "15",
+            "8",
             "--auth-user-pass",
             str(AUTH_FILE),
             "--auth-nocache",
         ]
     )
+    if not route_nopull:
+        command.extend(["--route-delay", "2"])
     
     version = get_openvpn_version()
     if version >= 2.5:
@@ -946,7 +946,7 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     message = "OpenVPN did not complete initialization."
     while time.time() - started < limit:
         try:
-            line = lines.get(timeout=0.5)
+            line = lines.get(timeout=0.2)
         except queue.Empty:
             if process.poll() is not None:
                 break
@@ -1062,16 +1062,24 @@ def normalize_location_value(value: Any) -> str:
 
 def get_location_lock() -> dict[str, Any]:
     state = get_state()
+    country = str(state.get("location_lock_country") or "")
+    country_short = str(state.get("location_lock_country_short") or "")
+    label = str(country or country_short or state.get("location_lock_label") or "").strip()
     return {
         "enabled": bool(state.get("location_lock_enabled")),
-        "country": str(state.get("location_lock_country") or ""),
-        "country_short": str(state.get("location_lock_country_short") or ""),
-        "location": str(state.get("location_lock_location") or ""),
-        "label": str(state.get("location_lock_label") or ""),
+        "country": country,
+        "country_short": country_short,
+        "location": "",
+        "label": label,
     }
 
 def location_lock_label_for_node(node: dict[str, Any]) -> str:
-    return str(node.get("location") or node.get("country") or node.get("country_short") or "").strip()
+    label = str(node.get("country") or node.get("country_short") or "").strip()
+    if not label:
+        loc = str(node.get("location") or "").strip()
+        if loc:
+            label = loc.split()[0]
+    return label
 
 def set_location_lock_from_node(node: dict[str, Any]) -> None:
     label = location_lock_label_for_node(node)
@@ -1079,9 +1087,9 @@ def set_location_lock_from_node(node: dict[str, Any]) -> None:
         location_lock_enabled=True,
         location_lock_country=str(node.get("country") or ""),
         location_lock_country_short=str(node.get("country_short") or ""),
-        location_lock_location=str(node.get("location") or ""),
+        location_lock_location="",
         location_lock_label=label,
-        last_check_message=f"已锁定自动切换地区: {label or '当前节点地区'}",
+        last_check_message=f"已锁定自动切换国家: {label or '当前节点国家'}",
     )
 
 def clear_location_lock() -> None:
@@ -1091,7 +1099,7 @@ def clear_location_lock() -> None:
         location_lock_country_short="",
         location_lock_location="",
         location_lock_label="",
-        last_check_message="已取消自动切换地区锁定",
+        last_check_message="已取消自动切换国家锁定",
     )
 
 def node_matches_location_lock(node: dict[str, Any], location_lock: Optional[dict[str, Any]] = None, strict_location: bool = True) -> bool:
@@ -1101,25 +1109,15 @@ def node_matches_location_lock(node: dict[str, Any], location_lock: Optional[dic
 
     lock_country_short = normalize_location_value(location_lock.get("country_short"))
     node_country_short = normalize_location_value(node.get("country_short"))
-    if lock_country_short and node_country_short and lock_country_short != node_country_short:
-        return False
+    if lock_country_short and node_country_short:
+        return lock_country_short == node_country_short
 
     lock_country = normalize_location_value(location_lock.get("country"))
     node_country = normalize_location_value(node.get("country"))
-    if lock_country and node_country and lock_country != node_country:
-        return False
+    if lock_country and node_country:
+        return lock_country == node_country
 
-    lock_location = normalize_location_value(location_lock.get("location"))
-    if not lock_location:
-        return True
-
-    node_location = normalize_location_value(node.get("location"))
-    if node_location:
-        if strict_location:
-            return node_location == lock_location
-        return True
-
-    return not strict_location
+    return False
 
 def get_residential_ip_lock() -> bool:
     state = get_state()
@@ -1216,27 +1214,15 @@ def merge_and_save_candidates(candidates: list[dict[str, Any]]) -> list[dict[str
         return merged
 
 def find_auto_switch_candidates(nodes: list[dict[str, Any]], location_lock: dict[str, Any], residential_ip_lock: bool) -> tuple[list[dict[str, Any]], bool]:
-    base_candidates = [
+    candidates = [
         n for n in nodes
         if n.get("probe_status") == "available"
         and not n.get("active")
         and node_matches_residential_ip_lock(n, residential_ip_lock, strict_ip_type=True)
+        and node_matches_location_lock(n, location_lock, strict_location=False)
     ]
-
-    exact_candidates = [
-        n for n in base_candidates
-        if node_matches_location_lock(n, location_lock, strict_location=True)
-    ]
-    if exact_candidates or not location_lock.get("enabled") or not location_lock.get("location"):
-        exact_candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
-        return exact_candidates, False
-
-    relaxed_candidates = [
-        n for n in base_candidates
-        if node_matches_location_lock(n, location_lock, strict_location=False)
-    ]
-    relaxed_candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
-    return relaxed_candidates, bool(relaxed_candidates)
+    candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+    return candidates, False
 
 def schedule_auto_replenish(reason: str = "") -> bool:
     global auto_replenish_in_progress, last_auto_replenish_at
@@ -1280,6 +1266,12 @@ def release_test_index(idx: int) -> None:
     with test_indexes_lock:
         active_test_indexes.discard(idx)
 
+def _probe_single_node_latency(h: str, p: int, fallback_ping: int, proto: str, result_box: list[int]) -> None:
+    try:
+        result_box[0] = vpn_utils.ping_latency_ms(h, p, fallback_ping, proto=proto)
+    except Exception:
+        result_box[0] = fallback_ping if fallback_ping > 0 else 0
+
 def test_node_by_id(node_id: str) -> dict[str, Any]:
     with lock:
         nodes = read_json(NODES_FILE, [])
@@ -1291,27 +1283,47 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         h = str(node.get("remote_host") or node.get("ip"))
         p = parse_int(node.get("remote_port"))
         fallback_ping = parse_int(node.get("ping"))
+        proto = str(node.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
 
-    temp_path = Path(config_file)
-    try:
-        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-        temp_path.write_text(config_text, encoding="utf-8")
-    except Exception as e:
-        raise RuntimeError(f"Failed to write temp config file: {e}")
+    latency = 0
+    ok = False
+    message = ""
+    if proto == "tcp" and p > 0:
+        tcp_ms = vpn_utils.tcp_latency_ms(h, p, vpn_utils.get_physical_interface(), timeout=1.5)
+        if tcp_ms <= 0:
+            message = "TCP 端口不可达 (快速检测失败)"
+        else:
+            latency = tcp_ms
 
-    latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-    
-    idx = get_free_test_index()
-    try:
-        ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
-    finally:
-        release_test_index(idx)
-    
-    try:
-        if temp_path.exists():
-            temp_path.unlink()
-    except Exception:
-        pass
+    if not message:
+        temp_path = Path(config_file)
+        try:
+            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+            temp_path.write_text(config_text, encoding="utf-8")
+        except Exception as e:
+            raise RuntimeError(f"Failed to write temp config file: {e}")
+
+        lat_box = [latency]
+        lat_thread = None
+        if latency <= 0:
+            lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
+            lat_thread.start()
+
+        idx = get_free_test_index()
+        try:
+            ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=8, dev=f"tun{idx}")
+        finally:
+            release_test_index(idx)
+
+        if lat_thread is not None:
+            lat_thread.join(timeout=1.5)
+        latency = lat_box[0]
+
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except Exception:
+            pass
 
     temp_node = {
         "id": node_id,
@@ -1364,26 +1376,49 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         h = str(n_info.get("remote_host") or n_info.get("ip"))
         p = parse_int(n_info.get("remote_port"))
         fallback_ping = parse_int(n_info.get("ping"))
-        
-        temp_path = Path(config_file)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception:
-            pass
+        proto = str(n_info.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
+
+        latency = 0
+        ok = False
+        message = ""
+        if proto == "tcp" and p > 0:
+            tcp_ms = vpn_utils.tcp_latency_ms(h, p, vpn_utils.get_physical_interface(), timeout=1.5)
+            if tcp_ms <= 0:
+                message = "TCP 端口不可达 (快速检测失败)"
+            else:
+                latency = tcp_ms
+
+        if not message:
+            temp_path = Path(config_file)
+            try:
+                CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+                temp_path.write_text(config_text, encoding="utf-8")
+            except Exception:
+                pass
+
+            lat_box = [latency]
+            lat_thread = None
+            if latency <= 0:
+                lat_thread = threading.Thread(target=_probe_single_node_latency, args=(h, p, fallback_ping, proto, lat_box), daemon=True)
+                lat_thread.start()
+
+            dev_name = f"tun{idx + 1}"
+            ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=8, dev=dev_name)
+
+            if lat_thread is not None:
+                lat_thread.join(timeout=1.5)
+            latency = lat_box[0]
+
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except Exception:
+                pass
             
-        latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-        dev_name = f"tun{idx + 1}"
-        ok, message, _ = run_openvpn_until_ready(config_file, keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
-        
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except Exception:
-            pass
-            
-        temp_node = {
+        return {
             "id": node_id,
+            "ip": n_info.get("ip"),
+            "remote_host": h,
             "latency_ms": latency,
             "probe_status": "available" if ok else "unavailable",
             "probe_message": message,
@@ -1395,20 +1430,6 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
             "ip_type": "",
             "quality": "",
         }
-        if ok:
-            ip_to_enrich = {
-                "ip": n_info.get("ip"),
-                "remote_host": h,
-                "owner": "",
-                "asn": "",
-                "as_name": "",
-                "location": "",
-                "ip_type": "",
-                "quality": "",
-            }
-            vpn_utils.enrich_ip_info([ip_to_enrich])
-            temp_node.update(ip_to_enrich)
-        return temp_node
 
     updated_nodes_map = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(to_test))) as executor:
@@ -1425,13 +1446,20 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
                     "probe_message": f"Test exception: {e}",
                     "latency_ms": 0
                 }
+
+    ok_nodes = [res for res in updated_nodes_map.values() if res.get("probe_status") == "available"]
+    if ok_nodes:
+        vpn_utils.enrich_ip_info(ok_nodes)
                 
     with lock:
         current_nodes = read_json(NODES_FILE, [])
         for n in current_nodes:
             nid = n.get("id")
             if nid in updated_nodes_map:
-                n.update(updated_nodes_map[nid])
+                res = updated_nodes_map[nid]
+                for k in ("latency_ms", "probe_status", "probe_message", "probed_at", "owner", "asn", "as_name", "location", "ip_type", "quality"):
+                    if k in res:
+                        n[k] = res[k]
         sorted_nodes = sort_all_nodes(current_nodes)
         write_json(NODES_FILE, sorted_nodes)
         
@@ -1442,13 +1470,12 @@ def try_connect_and_verify(node_id: str) -> bool:
         msg = connect_node(node_id, update_location_lock=False)
         if "Already connecting" in msg:
             return False
-        time.sleep(1)
-        res = check_proxy_health()
-        if res.get("ok"):
-            print(f"[防失联] 节点 {node_id} 成功连接且代理出口检测通过 (IP: {res.get('ip')}, 延迟: {res.get('latency_ms')} ms)", flush=True)
+        st = get_state()
+        if st.get("proxy_ok"):
+            print(f"[防失联] 节点 {node_id} 成功连接且代理出口检测通过 (IP: {st.get('proxy_ip')}, 延迟: {st.get('proxy_latency_ms')} ms)", flush=True)
             return True
         else:
-            err = res.get("error", "出口测试失败")
+            err = st.get("proxy_error") or "出口测试失败"
             print(f"[防失联] 节点 {node_id} OpenVPN 连通但本地代理连通性测试未通过: {err}，断开并测试下一个", flush=True)
             with lock:
                 nodes = read_json(NODES_FILE, [])
@@ -1580,7 +1607,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         n for n in local_to_test
                         if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
                     ]
-                local_to_test.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                local_to_test.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                 batch_ids = [n["id"] for n in local_to_test[:15]]
 
             if batch_ids:
@@ -1633,7 +1660,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         n for n in fresh_to_test
                         if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
                     ]
-                fresh_to_test.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                fresh_to_test.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                 batch_ids = [n["id"] for n in fresh_to_test[:20]]
 
             if batch_ids:
@@ -1689,7 +1716,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         and n.get("probe_status") != "available"
                         and node_matches_location_lock(n, location_lock, strict_location=False)
                     ]
-                    loc_untested.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+                    loc_untested.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                     batch_ids = [n["id"] for n in loc_untested[:15]]
 
                 if batch_ids:
@@ -1749,7 +1776,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                 n for n in nodes
                 if not n.get("active") and n.get("probe_status") != "available"
             ]
-            global_untested.sort(key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping"))))
+            global_untested.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
             batch_ids = [n["id"] for n in global_untested[:20]]
 
         if batch_ids:
@@ -1819,7 +1846,7 @@ def connect_node(node_id: str, update_location_lock: bool = False) -> str:
             raise RuntimeError(f"Failed to write configuration: {e}")
 
         set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
-        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
+        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True, timeout=15)
         if not ok or process is None:
             try:
                 if config_path.exists():
@@ -1852,7 +1879,8 @@ def connect_node(node_id: str, update_location_lock: bool = False) -> str:
             ip = node.get("ip") or node.get("remote_host")
             port = parse_int(node.get("remote_port"))
             fallback = parse_int(node.get("ping"))
-            latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+            proto = str(node.get("proto") or "")
+            latency = vpn_utils.ping_latency_ms(ip, port, fallback, proto=proto)
             if latency > 0:
                 last_active_latency = latency
         except Exception:
@@ -3515,7 +3543,7 @@ function renderResidentialIpLockButton() {
 }
 
 function getLockDisplayLabel(activeNode) {
-  return state.location_lock_label || (activeNode ? (activeNode.location || translateCountry(activeNode.country) || activeNode.country_short || "") : "");
+  return state.location_lock_country || state.location_lock_label || (activeNode ? (translateCountry(activeNode.country) || activeNode.country_short || "") : "");
 }
 
 function renderLocationLockButton(activeNode) {
@@ -3531,9 +3559,9 @@ function renderLocationLockButton(activeNode) {
   btn.style.border = enabled ? "none" : "1px solid var(--border-color)";
   btn.style.color = enabled ? "white" : "var(--text-primary)";
   btn.title = enabled
-    ? `自动切换已锁定在 ${label || "当前地区"}，点击取消`
-    : (activeNode ? `锁定自动切换到 ${label || "当前节点地区"}` : "连接节点后可锁定位置");
-  btn.innerHTML = `${enabled ? lockIcon : pinIcon}${enabled ? `已锁定 ${esc(shortLabel || "位置")}` : "锁定位置"}`;
+    ? `自动切换已锁定在 ${label || "当前国家"}，点击取消`
+    : (activeNode ? `锁定自动切换到 ${label || "当前节点国家"}` : "连接节点后可锁定国家");
+  btn.innerHTML = `${enabled ? lockIcon : pinIcon}${enabled ? `已锁定 ${esc(shortLabel || "国家")}` : "锁定国家"}`;
 }
 
 function renderAntiDisconnectButton() {
@@ -4251,10 +4279,10 @@ def check_proxy_health() -> dict[str, Any]:
         "-w", "\n%{time_total} %{http_code}",
         "-x", f"socks5h://127.0.0.1:{LOCAL_PROXY_PORT}",
         "http://ip.sb",
-        "--max-time", "5"
+        "--max-time", "3"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
         if res.returncode == 0:
             lines = res.stdout.strip().splitlines()
             if len(lines) >= 2:
@@ -4268,7 +4296,7 @@ def check_proxy_health() -> dict[str, Any]:
         
         # 如果 ip.sb 失败，使用备用地址 http://api.ipify.org
         cmd[7] = "http://api.ipify.org"
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
         if res.returncode == 0:
             lines = res.stdout.strip().splitlines()
             if len(lines) >= 2:
@@ -4285,7 +4313,7 @@ def check_proxy_health() -> dict[str, Any]:
         return {"ok": False, "error": f"出口连接测试异常: {e}"}
 
 def background_proxy_checker() -> None:
-    time.sleep(30)
+    time.sleep(10)
     while True:
         try:
             if is_connecting:
@@ -4340,7 +4368,7 @@ def background_proxy_checker() -> None:
         except Exception as e:
             print(f"[错误] 代理后台检测发生异常: {e}", flush=True)
             log_to_json("ERROR", "Proxy", f"检测守护线程发生异常: {e}")
-        time.sleep(30)
+        time.sleep(15)
 
 def active_node_pinger() -> None:
     global active_openvpn_node_id, is_connecting
