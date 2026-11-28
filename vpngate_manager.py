@@ -39,15 +39,15 @@ API_HTTPS_URL = os.environ.get("VPNGATE_API_HTTPS_URL", "https://www.vpngate.net
 API_HTTP_URL = os.environ.get("VPNGATE_API_HTTP_URL", "http://www.vpngate.net/api/iphone/").strip()
 MIRROR_HTTPS_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTPS_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "https://scssw.github.io/aimili-vpngate/vpngate.csv",
 ).strip()
 MIRROR_HTTP_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTP_URL",
-    "http://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "http://scssw.github.io/aimili-vpngate/vpngate.csv",
 ).strip()
 MIRROR_META_URL = os.environ.get(
     "VPNGATE_MIRROR_META_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.meta.json",
+    "https://scssw.github.io/aimili-vpngate/vpngate.meta.json",
 ).strip()
 API_URL = API_HTTPS_URL
 FETCH_INTERVAL_SECONDS = int(os.environ.get("FETCH_INTERVAL_SECONDS", "960"))
