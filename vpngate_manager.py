@@ -262,6 +262,10 @@ def get_state() -> dict[str, Any]:
     state.setdefault("manual_disconnected", False)
     state.setdefault("degraded_failover_active", False)
     state.setdefault("degraded_failover_reason", "")
+    state.setdefault("sort_priority_enabled", False)
+    state.setdefault("sort_priority_mode", "location")
+    state.setdefault("sort_priority_locations", [])
+    state.setdefault("sort_priority_asns", [])
     
     # Pre-populate settings inputs in UI
     ui_cfg = load_ui_config()
@@ -1083,14 +1087,26 @@ def location_lock_label_for_node(node: dict[str, Any]) -> str:
 
 def set_location_lock_from_node(node: dict[str, Any]) -> None:
     label = location_lock_label_for_node(node)
-    set_state(
-        location_lock_enabled=True,
-        location_lock_country=str(node.get("country") or ""),
-        location_lock_country_short=str(node.get("country_short") or ""),
-        location_lock_location="",
-        location_lock_label=label,
-        last_check_message=f"已锁定自动切换国家: {label or '当前节点国家'}",
+    new_country = str(node.get("country") or "")
+    new_country_short = str(node.get("country_short") or "")
+    old_lock = get_location_lock()
+    country_changed = (
+        normalize_location_value(old_lock.get("country_short")) != normalize_location_value(new_country_short)
+        or normalize_location_value(old_lock.get("country")) != normalize_location_value(new_country)
     )
+    updates: dict[str, Any] = {
+        "location_lock_enabled": True,
+        "location_lock_country": new_country,
+        "location_lock_country_short": new_country_short,
+        "location_lock_location": "",
+        "location_lock_label": label,
+        "last_check_message": f"已锁定自动切换国家: {label or '当前节点国家'}",
+    }
+    if country_changed:
+        updates["sort_priority_enabled"] = False
+        updates["sort_priority_locations"] = []
+        updates["sort_priority_asns"] = []
+    set_state(**updates)
 
 def clear_location_lock() -> None:
     set_state(
@@ -1099,6 +1115,9 @@ def clear_location_lock() -> None:
         location_lock_country_short="",
         location_lock_location="",
         location_lock_label="",
+        sort_priority_enabled=False,
+        sort_priority_locations=[],
+        sort_priority_asns=[],
         last_check_message="已取消自动切换国家锁定",
     )
 
@@ -1213,7 +1232,151 @@ def merge_and_save_candidates(candidates: list[dict[str, Any]]) -> list[dict[str
         write_json(NODES_FILE, merged)
         return merged
 
+def extract_node_location_key(node: dict[str, Any]) -> str:
+    loc = str(node.get("location") or "").strip()
+    if not loc:
+        return "未知位置"
+    parts = loc.split()
+    if len(parts) >= 2:
+        return parts[1]
+    return parts[0]
+
+def extract_node_asn_key(node: dict[str, Any]) -> str:
+    asn = str(node.get("asn") or "").strip()
+    if asn:
+        return asn
+    as_name = str(node.get("as_name") or "").strip()
+    if as_name:
+        return as_name
+    return "未知 ASN"
+
+def get_sort_priority_config(state: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    st = state or get_state()
+    anti_enabled = st.get("anti_disconnect_enabled", True) is not False
+    loc_enabled = bool(st.get("location_lock_enabled"))
+    enabled = bool(st.get("sort_priority_enabled")) and anti_enabled and loc_enabled
+    mode = str(st.get("sort_priority_mode") or "location")
+    if mode not in ("location", "asn"):
+        mode = "location"
+    locations = [str(x) for x in (st.get("sort_priority_locations") or []) if str(x).strip()]
+    asns = [str(x) for x in (st.get("sort_priority_asns") or []) if str(x).strip()]
+    return {
+        "enabled": enabled,
+        "mode": mode,
+        "locations": locations,
+        "asns": asns,
+    }
+
+def node_priority_rank(node: dict[str, Any], sort_cfg: Optional[dict[str, Any]] = None) -> int:
+    cfg = sort_cfg if sort_cfg is not None else get_sort_priority_config()
+    if not cfg.get("enabled"):
+        return 0
+    if cfg.get("mode") == "asn":
+        order = cfg.get("asns") or []
+        key = extract_node_asn_key(node)
+    else:
+        order = cfg.get("locations") or []
+        key = extract_node_location_key(node)
+    try:
+        return order.index(key)
+    except ValueError:
+        return len(order)
+
+def enrich_nodes_for_location_lock(location_lock: dict[str, Any]) -> list[dict[str, Any]]:
+    with lock:
+        nodes = read_json(NODES_FILE, [])
+        matching = [
+            n for n in nodes
+            if node_matches_location_lock(n, location_lock, strict_location=False)
+        ]
+        to_enrich = [
+            dict(n) for n in matching
+            if not str(n.get("location") or "").strip() or not str(n.get("asn") or "").strip()
+        ]
+
+    if to_enrich:
+        vpn_utils.enrich_ip_info(to_enrich)
+        enriched_by_id = {n["id"]: n for n in to_enrich if n.get("id")}
+        with lock:
+            nodes = read_json(NODES_FILE, [])
+            changed = False
+            for n in nodes:
+                src = enriched_by_id.get(n.get("id"))
+                if src:
+                    for k in ("owner", "asn", "as_name", "location", "ip_type", "quality"):
+                        if src.get(k) not in (None, ""):
+                            n[k] = src[k]
+                            changed = True
+            if changed:
+                write_json(NODES_FILE, nodes)
+            matching = [
+                n for n in nodes
+                if node_matches_location_lock(n, location_lock, strict_location=False)
+            ]
+    return matching
+
+def scan_location_sort_priority() -> dict[str, Any]:
+    state = get_state()
+    if state.get("anti_disconnect_enabled", True) is False:
+        raise ValueError("请先开启防失联保护后再使用排序优先")
+    location_lock = get_location_lock()
+    if not location_lock.get("enabled"):
+        raise ValueError("请先锁定国家后再配置排序优先")
+
+    matching = enrich_nodes_for_location_lock(location_lock)
+    loc_counts: dict[str, int] = {}
+    asn_counts: dict[str, int] = {}
+    for n in matching:
+        loc_key = extract_node_location_key(n)
+        asn_key = extract_node_asn_key(n)
+        loc_counts[loc_key] = loc_counts.get(loc_key, 0) + 1
+        asn_counts[asn_key] = asn_counts.get(asn_key, 0) + 1
+
+    default_locations = [
+        {"name": k, "count": v}
+        for k, v in sorted(loc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    default_asns = [
+        {"name": k, "count": v}
+        for k, v in sorted(asn_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    def merge_saved_order(default_items: list[dict[str, Any]], saved_order: list[str]) -> list[dict[str, Any]]:
+        if not saved_order:
+            return default_items
+        by_name = {item["name"]: item for item in default_items}
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for name in saved_order:
+            if name in by_name and name not in seen:
+                result.append(by_name[name])
+                seen.add(name)
+        for item in default_items:
+            if item["name"] not in seen:
+                result.append(item)
+                seen.add(item["name"])
+        return result
+
+    saved_locs = [str(x) for x in (state.get("sort_priority_locations") or [])]
+    saved_asns = [str(x) for x in (state.get("sort_priority_asns") or [])]
+    mode = str(state.get("sort_priority_mode") or "location")
+    if mode not in ("location", "asn"):
+        mode = "location"
+
+    return {
+        "ok": True,
+        "country_label": location_lock.get("label") or location_lock.get("country") or "当前国家",
+        "total_nodes": len(matching),
+        "enabled": bool(state.get("sort_priority_enabled")),
+        "mode": mode,
+        "locations": merge_saved_order(default_locations, saved_locs),
+        "asns": merge_saved_order(default_asns, saved_asns),
+        "default_locations": default_locations,
+        "default_asns": default_asns,
+    }
+
 def find_auto_switch_candidates(nodes: list[dict[str, Any]], location_lock: dict[str, Any], residential_ip_lock: bool) -> tuple[list[dict[str, Any]], bool]:
+    sort_cfg = get_sort_priority_config()
     candidates = [
         n for n in nodes
         if n.get("probe_status") == "available"
@@ -1221,7 +1384,7 @@ def find_auto_switch_candidates(nodes: list[dict[str, Any]], location_lock: dict
         and node_matches_residential_ip_lock(n, residential_ip_lock, strict_ip_type=True)
         and node_matches_location_lock(n, location_lock, strict_location=False)
     ]
-    candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+    candidates.sort(key=lambda n: (node_priority_rank(n, sort_cfg), parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
     return candidates, False
 
 def schedule_auto_replenish(reason: str = "") -> bool:
@@ -1567,6 +1730,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
             break
 
         if loc_enabled or res_enabled:
+            sort_cfg = get_sort_priority_config(state)
             with lock:
                 nodes = read_json(NODES_FILE, [])
                 local_to_test = [
@@ -1580,7 +1744,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         n for n in local_to_test
                         if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
                     ]
-                local_to_test.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
+                local_to_test.sort(key=lambda n: (node_priority_rank(n, sort_cfg), 0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                 batch_ids = [n["id"] for n in local_to_test[:15]]
 
             if batch_ids:
@@ -1620,6 +1784,9 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
             vpn_utils.check_and_fix_dns()
 
         if fetched:
+            sort_cfg = get_sort_priority_config(state)
+            if sort_cfg.get("enabled") and loc_enabled:
+                enrich_nodes_for_location_lock(location_lock)
             with lock:
                 nodes = read_json(NODES_FILE, [])
                 fresh_to_test = [
@@ -1633,7 +1800,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         n for n in fresh_to_test
                         if node_matches_residential_ip_lock(n, res_enabled, strict_ip_type=False)
                     ]
-                fresh_to_test.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
+                fresh_to_test.sort(key=lambda n: (node_priority_rank(n, sort_cfg), 0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                 batch_ids = [n["id"] for n in fresh_to_test[:20]]
 
             if batch_ids:
@@ -1681,6 +1848,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                     break
 
             if not connected:
+                sort_cfg = get_sort_priority_config(state)
                 with lock:
                     nodes = read_json(NODES_FILE, [])
                     loc_untested = [
@@ -1689,7 +1857,7 @@ def run_anti_disconnect_engine(reason: str = "") -> None:
                         and n.get("probe_status") != "available"
                         and node_matches_location_lock(n, location_lock, strict_location=False)
                     ]
-                    loc_untested.sort(key=lambda n: (0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
+                    loc_untested.sort(key=lambda n: (node_priority_rank(n, sort_cfg), 0 if n.get("probe_status") == "not_checked" else 1, float(n.get("probed_at") or 0), -parse_int(n.get("score")), parse_int(n.get("ping"))))
                     batch_ids = [n["id"] for n in loc_untested[:15]]
 
                 if batch_ids:
@@ -3096,6 +3264,163 @@ INDEX_HTML = r"""<!doctype html>
       box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
       background: rgba(15, 23, 42, 0.6);
     }
+
+    /* Sort Priority Modal */
+    .sort-priority-modal-content {
+      max-width: 880px;
+      width: 94%;
+      padding: 24px 28px;
+    }
+    .priority-columns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-top: 14px;
+    }
+    @media (max-width: 760px) {
+      .priority-columns {
+        grid-template-columns: 1fr;
+      }
+    }
+    .priority-col {
+      border-radius: 14px;
+      padding: 14px;
+      transition: all 0.2s ease;
+      display: flex;
+      flex-direction: column;
+      max-height: 400px;
+      border: 2px solid transparent;
+    }
+    .priority-col.is-green {
+      background: rgba(16, 185, 129, 0.08);
+      border-color: rgba(16, 185, 129, 0.55);
+      box-shadow: 0 0 18px rgba(16, 185, 129, 0.12);
+    }
+    .priority-col.is-yellow {
+      background: rgba(245, 158, 11, 0.07);
+      border-color: rgba(245, 158, 11, 0.5);
+      cursor: pointer;
+    }
+    .priority-col.is-yellow:hover {
+      background: rgba(245, 158, 11, 0.12);
+      border-color: rgba(245, 158, 11, 0.8);
+    }
+    .priority-col-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 10px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      cursor: pointer;
+      user-select: none;
+    }
+    .priority-col-title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .priority-col.is-green .priority-col-title {
+      color: #34d399;
+    }
+    .priority-col.is-yellow .priority-col-title {
+      color: #fbbf24;
+    }
+    .priority-status-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+    .priority-col.is-green .priority-status-pill {
+      background: rgba(16, 185, 129, 0.22);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+    }
+    .priority-col.is-yellow .priority-status-pill {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.4);
+    }
+    .priority-list {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .priority-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 13px;
+    }
+    .priority-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .priority-rank {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      width: 22px;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .priority-name {
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .priority-item-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .priority-count {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+    .priority-move-btn {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .priority-move-btn:hover:not(:disabled) {
+      background: rgba(99, 102, 241, 0.25);
+      border-color: rgba(99, 102, 241, 0.5);
+    }
+    .priority-move-btn:disabled {
+      opacity: 0.3;
+      cursor: not-allowed;
+    }
   </style>
 </head>
 <body>
@@ -3115,6 +3440,10 @@ INDEX_HTML = r"""<!doctype html>
     <button id="location_lock" class="btn-primary" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary); max-width: 176px; white-space: nowrap;">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 11c1.657 0 3-1.343 3-3S13.657 5 12 5 9 6.343 9 8s1.343 3 3 3z" /><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.5c0 5.25-7.5 12-7.5 12s-7.5-6.75-7.5-12a7.5 7.5 0 1115 0z" /></svg>
       锁定位置
+    </button>
+    <button id="sort_priority_btn" class="btn-primary" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary); max-width: 176px; white-space: nowrap;" title="需开启防失联保护后才能使用排序优先">
+      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12" /></svg>
+      排序优先
     </button>
     <button id="anti_disconnect_toggle" class="btn-primary" style="background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.3); color: #34d399; max-width: 176px; white-space: nowrap;" title="防失联策略：断连先测锁定地区/住宅，无效更新节点重试，仍无可用放开代理+住宅并发测试直到连上">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
@@ -3230,7 +3559,7 @@ INDEX_HTML = r"""<!doctype html>
             测试状态: <span id="proxy_status_badge" class="badge not_checked" style="margin-left: 4px;">未检测</span>
           </div>
           <div style="font-size: 12px; color: var(--text-secondary); margin-top: 4px;">
-            出口 IP: <span id="proxy_ip_val" class="mono" style="font-weight: 600; color: var(--text-primary);">-</span> 
+            出口 IP: <span id="proxy_ip_val" class="mono" style="font-weight: 600; color: var(--text-primary); cursor: default; text-decoration: underline dotted rgba(148, 163, 184, 0.4); text-underline-offset: 3px;" title="点击复制出口 IP">-</span><span id="proxy_ip_copied" style="display: none; margin-left: 6px; font-size: 11px; color: #34d399; font-weight: 600;">已复制</span> 
             <span id="proxy_latency_val" style="margin-left: 8px;"></span>
           </div>
         </div>
@@ -3349,6 +3678,57 @@ INDEX_HTML = r"""<!doctype html>
           <button type="submit" id="settings_submit_btn" class="btn-primary" style="height: 40px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存修改</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Sort Priority Modal -->
+  <div id="sort_priority_modal" class="modal">
+    <div class="modal-content sort-priority-modal-content">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+        <h3 style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: #34d399;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12" /></svg>
+          排序优先设置
+          <span id="sort_priority_country_badge" style="font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; background: rgba(99, 102, 241, 0.2); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.35);"></span>
+        </h3>
+        <button type="button" onclick="closeSortPriorityModal()" style="background: transparent; border: none; padding: 4px; cursor: pointer; color: var(--text-secondary); width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 50%;" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      </div>
+      <div style="font-size: 13px; color: var(--text-secondary); margin-bottom: 6px;">
+        绿色为失联后当前启用的优先分类，点击黄色分类可切换；点击条目右侧上下箭头可调整连接顺序。
+      </div>
+      <div id="sort_priority_error" style="color: var(--danger); font-size: 13px; margin: 8px 0; padding: 8px 12px; background: rgba(244,63,94,0.1); border: 1px solid rgba(244,63,94,0.2); border-radius: 6px; display: none;"></div>
+      <div id="sort_priority_loading" style="text-align: center; padding: 40px 16px; color: var(--text-secondary); font-size: 14px; display: none;">
+        正在搜索并解析当前锁定国家节点的位置与 ASN 信息...
+      </div>
+
+      <div id="sort_priority_columns" class="priority-columns">
+        <div id="priority_col_location" class="priority-col is-green" onclick="selectSortPriorityMode('location')">
+          <div class="priority-col-header">
+            <span class="priority-col-title">位置分类</span>
+            <span id="priority_pill_location" class="priority-status-pill">当前启用</span>
+          </div>
+          <div id="priority_list_location" class="priority-list"></div>
+        </div>
+        <div id="priority_col_asn" class="priority-col is-yellow" onclick="selectSortPriorityMode('asn')">
+          <div class="priority-col-header">
+            <span class="priority-col-title">ASN 分类</span>
+            <span id="priority_pill_asn" class="priority-status-pill">点击切换启用</span>
+          </div>
+          <div id="priority_list_asn" class="priority-list"></div>
+        </div>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 18px; flex-wrap: wrap;">
+        <div style="display: flex; gap: 8px;">
+          <button type="button" onclick="resetSortPriorityToDefault()" style="height: 38px; padding: 0 14px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: rgba(255,255,255,0.05); color: var(--text-secondary); cursor: pointer;">按数量恢复默认</button>
+          <button type="button" id="sort_priority_disable_btn" onclick="saveSortPriority(false)" style="height: 38px; padding: 0 14px; font-weight: 600; border-radius: 8px; border: 1px solid rgba(244,63,94,0.35); background: rgba(244,63,94,0.12); color: #fb7185; cursor: pointer;">关闭排序优先</button>
+        </div>
+        <div style="display: flex; gap: 10px;">
+          <button type="button" onclick="closeSortPriorityModal()" style="height: 38px; padding: 0 16px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">取消</button>
+          <button type="button" id="sort_priority_save_btn" onclick="saveSortPriority(true)" class="btn-primary" style="height: 38px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存并启用</button>
+        </div>
+      </div>
     </div>
   </div>
 </main>
@@ -3549,11 +3929,38 @@ function renderAntiDisconnectButton() {
   btn.innerHTML = `${shieldIcon}${enabled ? "防失联: 开启" : "防失联: 关闭"}`;
 }
 
+function renderSortPriorityButton() {
+  const btn = $("sort_priority_btn");
+  if (!btn) return;
+  const antiEnabled = state.anti_disconnect_enabled !== false;
+  const locEnabled = !!state.location_lock_enabled;
+  const sortEnabled = !!state.sort_priority_enabled && antiEnabled && locEnabled;
+  const mode = state.sort_priority_mode === "asn" ? "ASN" : "位置";
+  const sortIcon = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12" /></svg>`;
+  btn.disabled = !antiEnabled || !!state.is_connecting;
+  btn.style.opacity = antiEnabled ? "1" : "0.45";
+  btn.style.cursor = (!antiEnabled || state.is_connecting) ? "not-allowed" : "pointer";
+  btn.style.background = sortEnabled ? "rgba(16, 185, 129, 0.18)" : "rgba(255, 255, 255, 0.08)";
+  btn.style.border = sortEnabled ? "1px solid rgba(16, 185, 129, 0.45)" : "1px solid var(--border-color)";
+  btn.style.color = sortEnabled ? "#34d399" : "var(--text-primary)";
+  if (!antiEnabled) {
+    btn.title = "需先开启「防失联」保护才能开启排序优先";
+  } else if (!locEnabled) {
+    btn.title = "请先点击左侧「锁定国家」后再配置排序优先";
+  } else if (sortEnabled) {
+    btn.title = `排序优先已开启（当前按 ${mode} 优先），点击修改分类或顺序`;
+  } else {
+    btn.title = "搜索当前锁定国家的节点位置与 ASN 分类，设置失联后优先连接的节点分类";
+  }
+  btn.innerHTML = `${sortIcon}${sortEnabled ? `排序优先: ${mode}` : "排序优先"}`;
+}
+
 function render(){
   const activeNodeId = state.active_openvpn_node_id;
   const activeNode = nodes.find(n => n.active || n.id === activeNodeId);
   renderResidentialIpLockButton();
   renderLocationLockButton(activeNode);
+  renderSortPriorityButton();
   renderAntiDisconnectButton();
   
   // Render separated Active Node Card
@@ -3659,6 +4066,7 @@ function render(){
     pBadge.style.borderColor = "rgba(245, 158, 11, 0.3)";
     pBadge.innerHTML = `<span class="badge-pulse" style="background: #f59e0b;"></span>正在连接`;
     pIpVal.textContent = state.active_node_latency || "正在连接...";
+    pIpVal.style.cursor = "default";
     pLatVal.innerHTML = `<span style="color: var(--text-secondary); font-size: 12px;">${esc(state.last_check_message || "正在与 VPN 节点建立加密隧道，请稍候...")}</span>`;
     pBtn.disabled = true;
     pBtn.style.opacity = "0.5";
@@ -3675,12 +4083,14 @@ function render(){
         pBadge.className = "badge available";
         pBadge.textContent = "可用";
         pIpVal.textContent = state.proxy_ip || "-";
+        pIpVal.style.cursor = (state.proxy_ip && state.proxy_ip !== "-") ? "pointer" : "default";
         const latencyClass = getLatencyClass(state.proxy_latency_ms);
         pLatVal.innerHTML = `<span class="latency-val ${latencyClass}" style="margin-left:8px;">${state.proxy_latency_ms} ms</span>`;
       } else {
         pBadge.className = "badge unavailable";
         pBadge.textContent = "不可用";
         pIpVal.textContent = "-";
+        pIpVal.style.cursor = "default";
         if (state.last_check_message) {
           pLatVal.innerHTML = `<span style="color: var(--text-secondary); font-size: 12px;">${esc(state.last_check_message)}</span>`;
         } else {
@@ -4027,10 +4437,163 @@ $("anti_disconnect_toggle").onclick=async()=>{
     }
     state.anti_disconnect_enabled = enable;
     renderAntiDisconnectButton();
+    renderSortPriorityButton();
   } catch(e) {
     alert("防失联请求失败");
   } finally {
     btn.disabled = false;
+  }
+};
+
+let sortPriorityDraft = {
+  mode: "location",
+  locations: [],
+  asns: [],
+  defaultLocations: [],
+  defaultAsns: [],
+};
+
+function renderSortPriorityModalContent() {
+  const locCol = $("priority_col_location");
+  const asnCol = $("priority_col_asn");
+  const locPill = $("priority_pill_location");
+  const asnPill = $("priority_pill_asn");
+  const isLoc = sortPriorityDraft.mode !== "asn";
+
+  locCol.className = `priority-col ${isLoc ? "is-green" : "is-yellow"}`;
+  asnCol.className = `priority-col ${isLoc ? "is-yellow" : "is-green"}`;
+  locPill.textContent = isLoc ? "当前启用" : "点击切换启用";
+  asnPill.textContent = isLoc ? "点击切换启用" : "当前启用";
+
+  const renderList = (elId, items, type) => {
+    const el = $(elId);
+    if (!items || items.length === 0) {
+      el.innerHTML = `<div style="color: var(--text-secondary); font-size: 13px; text-align: center; padding: 20px 0;">暂无数据</div>`;
+      return;
+    }
+    el.innerHTML = items.map((item, idx) => `
+      <div class="priority-item">
+        <div class="priority-item-left">
+          <span class="priority-rank">${idx + 1}</span>
+          <span class="priority-name" title="${esc(item.name)}">${esc(item.name)}</span>
+        </div>
+        <div class="priority-item-right">
+          <span class="priority-count">${item.count} 个</span>
+          <button type="button" class="priority-move-btn" title="上移" ${idx === 0 ? "disabled" : ""} onclick="event.stopPropagation(); moveSortPriorityItem('${type}', ${idx}, -1)">↑</button>
+          <button type="button" class="priority-move-btn" title="下移" ${idx === items.length - 1 ? "disabled" : ""} onclick="event.stopPropagation(); moveSortPriorityItem('${type}', ${idx}, 1)">↓</button>
+        </div>
+      </div>
+    `).join("");
+  };
+
+  renderList("priority_list_location", sortPriorityDraft.locations, "location");
+  renderList("priority_list_asn", sortPriorityDraft.asns, "asn");
+}
+
+function selectSortPriorityMode(mode) {
+  if (mode !== "location" && mode !== "asn") return;
+  sortPriorityDraft.mode = mode;
+  renderSortPriorityModalContent();
+}
+
+function moveSortPriorityItem(type, index, delta) {
+  const arr = type === "asn" ? sortPriorityDraft.asns : sortPriorityDraft.locations;
+  const targetIdx = index + delta;
+  if (targetIdx < 0 || targetIdx >= arr.length) return;
+  const temp = arr[index];
+  arr[index] = arr[targetIdx];
+  arr[targetIdx] = temp;
+  renderSortPriorityModalContent();
+}
+
+function resetSortPriorityToDefault() {
+  sortPriorityDraft.locations = sortPriorityDraft.defaultLocations.map(x => ({...x}));
+  sortPriorityDraft.asns = sortPriorityDraft.defaultAsns.map(x => ({...x}));
+  renderSortPriorityModalContent();
+}
+
+function closeSortPriorityModal() {
+  $("sort_priority_modal").style.display = "none";
+}
+
+async function saveSortPriority(enable) {
+  const errEl = $("sort_priority_error");
+  const saveBtn = $("sort_priority_save_btn");
+  errEl.style.display = "none";
+  saveBtn.disabled = true;
+  try {
+    const response = await fetch("./api/sort_priority", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        enabled: !!enable,
+        mode: sortPriorityDraft.mode,
+        locations: sortPriorityDraft.locations.map(x => x.name),
+        asns: sortPriorityDraft.asns.map(x => x.name),
+      })
+    });
+    const result = await response.json();
+    if (!result.ok) {
+      errEl.textContent = result.error || "保存失败";
+      errEl.style.display = "block";
+      return;
+    }
+    state = result.state || state;
+    render();
+    closeSortPriorityModal();
+  } catch (e) {
+    errEl.textContent = "保存排序优先请求失败";
+    errEl.style.display = "block";
+  } finally {
+    saveBtn.disabled = false;
+  }
+}
+
+$("sort_priority_btn").onclick=async()=>{
+  if (state.anti_disconnect_enabled === false) {
+    alert("请先开启防失联保护后再开启排序优先");
+    return;
+  }
+  if (!state.location_lock_enabled) {
+    alert("请先点击左侧「锁定国家」锁定目标国家后，再设置排序优先");
+    return;
+  }
+
+  $("sort_priority_error").style.display = "none";
+  $("sort_priority_columns").style.display = "none";
+  $("sort_priority_loading").style.display = "block";
+  $("sort_priority_country_badge").textContent = getLockDisplayLabel(nodes.find(n => n.active || n.id === state.active_openvpn_node_id)) || "当前国家";
+  $("sort_priority_disable_btn").style.display = state.sort_priority_enabled ? "inline-block" : "none";
+  $("sort_priority_modal").style.display = "flex";
+
+  try {
+    const response = await fetch("./api/sort_priority/scan", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({})
+    });
+    const result = await response.json();
+    if (!result.ok) {
+      $("sort_priority_loading").style.display = "none";
+      $("sort_priority_error").textContent = result.error || "扫描失败";
+      $("sort_priority_error").style.display = "block";
+      return;
+    }
+    $("sort_priority_country_badge").textContent = `${result.country_label} · ${result.total_nodes} 个节点`;
+    sortPriorityDraft = {
+      mode: result.mode || "location",
+      locations: result.locations || [],
+      asns: result.asns || [],
+      defaultLocations: result.default_locations || [],
+      defaultAsns: result.default_asns || [],
+    };
+    $("sort_priority_loading").style.display = "none";
+    $("sort_priority_columns").style.display = "grid";
+    renderSortPriorityModalContent();
+  } catch (e) {
+    $("sort_priority_loading").style.display = "none";
+    $("sort_priority_error").textContent = "扫描节点位置和 ASN 失败";
+    $("sort_priority_error").style.display = "block";
   }
 };
 
@@ -4070,6 +4633,7 @@ $("btn_test_proxy").onclick = async () => {
       badge.className = "badge available";
       badge.textContent = "可用";
       ipVal.textContent = result.ip || "-";
+      ipVal.style.cursor = (result.ip && result.ip !== "-") ? "pointer" : "default";
       
       const latencyClass = getLatencyClass(result.latency_ms);
       latVal.innerHTML = `<span class="latency-val ${latencyClass}" style="margin-left:8px;">${result.latency_ms} ms</span>`;
@@ -4077,16 +4641,51 @@ $("btn_test_proxy").onclick = async () => {
       badge.className = "badge unavailable";
       badge.textContent = "不可用";
       ipVal.textContent = "-";
+      ipVal.style.cursor = "default";
       latVal.innerHTML = `<span class="latency-val latency-poor" style="margin-left:8px; font-size:11px;" title="${esc(result.error)}">连接失败</span>`;
     }
   } catch (e) {
     badge.className = "badge unavailable";
     badge.textContent = "网络错误";
     ipVal.textContent = "-";
+    ipVal.style.cursor = "default";
     latVal.innerHTML = `<span class="latency-val latency-poor" style="margin-left:8px; font-size:11px;">请求出错</span>`;
   } finally {
     btn.disabled = false;
     btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg> 测试代理`;
+  }
+};
+
+let proxyIpCopyTimer = null;
+$("proxy_ip_val").onclick = async () => {
+  const ip = ($("proxy_ip_val").textContent || "").trim();
+  if (!ip || ip === "-" || state.is_connecting) return;
+  let copied = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(ip);
+      copied = true;
+    } catch (e) {}
+  }
+  if (!copied) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = ip;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      copied = document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (e) {}
+  }
+  if (copied) {
+    const tip = $("proxy_ip_copied");
+    if (tip) {
+      tip.style.display = "inline";
+      if (proxyIpCopyTimer) clearTimeout(proxyIpCopyTimer);
+      proxyIpCopyTimer = setTimeout(() => { tip.style.display = "none"; }, 1500);
+    }
   }
 };
 
@@ -4733,6 +5332,42 @@ class Handler(BaseHTTPRequestHandler):
                 if enabled and not active_openvpn_running() and not get_state().get("manual_disconnected"):
                     trigger_anti_disconnect_failover("user_enabled_anti_disconnect")
                 self.send_json({"ok": True, "anti_disconnect_enabled": enabled})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/sort_priority/scan":
+            try:
+                result = scan_location_sort_priority()
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/sort_priority":
+            try:
+                length = parse_int(self.headers.get("Content-Length"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length > 0 else {}
+                st = get_state()
+                enabled = bool(payload.get("enabled"))
+                if enabled and st.get("anti_disconnect_enabled", True) is False:
+                    self.send_json({"ok": False, "error": "请先开启防失联保护后再开启排序优先"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if enabled and not st.get("location_lock_enabled"):
+                    self.send_json({"ok": False, "error": "请先锁定国家后再开启排序优先"}, HTTPStatus.BAD_REQUEST)
+                    return
+                mode = str(payload.get("mode") or "location")
+                if mode not in ("location", "asn"):
+                    mode = "location"
+                locations = [str(x).strip() for x in (payload.get("locations") or []) if str(x).strip()]
+                asns = [str(x).strip() for x in (payload.get("asns") or []) if str(x).strip()]
+                mode_label = "ASN 优先" if mode == "asn" else "位置优先"
+                set_state(
+                    sort_priority_enabled=enabled,
+                    sort_priority_mode=mode,
+                    sort_priority_locations=locations,
+                    sort_priority_asns=asns,
+                    last_check_message=f"已开启防失联排序优先 ({mode_label})" if enabled else "已关闭防失联排序优先",
+                )
+                self.send_json({"ok": True, "state": get_state()})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_node":
