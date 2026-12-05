@@ -336,8 +336,14 @@ def load_ip_cache() -> dict[str, dict[str, Any]]:
 def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
     with ip_cache_lock:
         try:
+            now = time.time()
+            pruned = {
+                ip: entry
+                for ip, entry in cache.items()
+                if isinstance(entry, dict) and now - float(entry.get("cached_at", 0) or 0) < 7 * 24 * 3600
+            }
             DATA_DIR.mkdir(exist_ok=True)
-            IP_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+            IP_CACHE_FILE.write_text(json.dumps(pruned, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
 

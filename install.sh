@@ -59,8 +59,18 @@ GITHUB_REPO="${2:-${DEFAULT_REPO}}"
 
 GITHUB_URL="https://github.com/${GITHUB_USER}/${GITHUB_REPO}.git"
 
-echo -e "\n${YELLOW}[1/4] 正在安装系统基础依赖...${PLAIN}"
-if [ "$PKG_MGR" = "apt-get" ]; then
+echo -e "\n${YELLOW}[1/4] 正在检查并安装系统基础依赖...${PLAIN}"
+DEPS_READY=true
+for cmd in openvpn curl git iptables ip ping pkill python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        DEPS_READY=false
+        break
+    fi
+done
+
+if [ "$DEPS_READY" = "true" ]; then
+    echo -e "  -> ${GREEN}系统基础依赖已就绪，跳过 apt/apk/yum 更新与安装（节省内存与时间）。${PLAIN}"
+elif [ "$PKG_MGR" = "apt-get" ]; then
     echo -e "  -> 正在运行 apt-get update 更新软件源清单..."
     apt-get update -q || true
     echo -e "  -> 正在安装基础依赖包 (openvpn, curl, git, ca-certificates, iptables, iproute2, psmisc, python3)..."
@@ -78,6 +88,21 @@ elif [ "$PKG_MGR" = "dnf" ] || [ "$PKG_MGR" = "yum" ]; then
     fi
     $PKG_MGR install -y openvpn curl git ca-certificates iptables iproute psmisc python3 || \
     $PKG_MGR install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3
+fi
+
+# Auto-enable 512MB swapfile on low-RAM (<1GB) VPS with 0 swap to prevent OOM
+MEM_TOTAL_KB=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+SWAP_TOTAL_KB=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "${MEM_TOTAL_KB:-0}" -gt 0 ] && [ "${MEM_TOTAL_KB:-0}" -lt 1048576 ] && [ "${SWAP_TOTAL_KB:-0}" -eq 0 ] && [ ! -f /swapfile ]; then
+    echo -e "  -> 检测到小内存机器 ($((MEM_TOTAL_KB / 1024)) MB) 且无 Swap，尝试自动配置 512MB Swap..."
+    if (fallocate -l 512M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=512 status=none) && \
+       chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+        grep -q '/swapfile' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        echo -e "  -> ${GREEN}已成功启用 512MB Swap 缓冲分区！${PLAIN}"
+    else
+        rm -f /swapfile 2>/dev/null || true
+        echo -e "  -> ${YELLOW}当前虚拟化环境不支持手动创建 Swap，已跳过。${PLAIN}"
+    fi
 fi
 
 # 4. Clone or pull the repository
@@ -132,6 +157,9 @@ WorkingDirectory=${INSTALL_DIR}
 ExecStart=/usr/bin/python3 vpngate_manager.py
 Restart=always
 RestartSec=5
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTHONDONTWRITEBYTECODE=1
+MemoryHigh=128M
 EnvironmentFile=-/etc/default/aimilivpn
 
 [Install]
@@ -307,6 +335,20 @@ def get_service_pid(service_name="aimilivpn.service"):
 def check_service_active(service_name="aimilivpn.service"):
     return get_service_pid(service_name) is not None
 
+def get_service_memory_mb(pid):
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / 1024.0
+    except Exception:
+        pass
+    return None
+
 def check_openvpn_process():
     try:
         for pid_dir in os.listdir('/proc'):
@@ -364,7 +406,9 @@ def print_status():
     bold = "\033[1m"
     yellow = "\033[1;33m"
     
-    backend_status = f"{green}[已激活] (PID: {pid}){reset}" if (service_ok and pid) else f"{red}[未启动]{reset}"
+    mem_mb = get_service_memory_mb(pid) if (service_ok and pid) else None
+    mem_str = f" | 内存: {mem_mb:.1f} MB" if mem_mb is not None else ""
+    backend_status = f"{green}[已激活] (PID: {pid}{mem_str}){reset}" if (service_ok and pid) else f"{red}[未启动]{reset}"
     
     if is_connecting:
         gateway_status = f"{yellow}[切换中...]{reset}"
@@ -941,6 +985,11 @@ fi
 # 8. Start service
 echo -e "\n正在启动 AimiliVPN 服务并初始化网络..."
 systemctl restart aimilivpn.service || true
+sync
+if [ -w /proc/sys/vm/drop_caches ]; then
+    echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+fi
+echo -e "  -> ${GREEN}已启用内存优化与自动释放 (MALLOC_ARENA_MAX=2, MemoryHigh=128M, 定时 GC + malloc_trim)${PLAIN}"
 
 # Wait and poll for node loading and active connection
 echo -e "\n正在等待 AimiliVPN 首次获取节点并建立加密通道 (此过程可能需要 5-30 秒)..."

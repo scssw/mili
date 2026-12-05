@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import csv
+import gc
+import io
 import json
 import os
 import queue
@@ -57,6 +59,8 @@ MAX_SCAN_ROWS = int(os.environ.get("MAX_SCAN_ROWS", "1000"))
 API_FETCH_TIMEOUT_SECONDS = int(os.environ.get("API_FETCH_TIMEOUT_SECONDS", "10"))
 API_SOURCE_DEADLINE_SECONDS = int(os.environ.get("API_SOURCE_DEADLINE_SECONDS", "6"))
 NODE_TEST_BATCH_SIZE = int(os.environ.get("NODE_TEST_BATCH_SIZE", "20"))
+NODE_TEST_CONCURRENCY = max(1, int(os.environ.get("NODE_TEST_CONCURRENCY", "5")))
+MEMORY_RECLAIM_INTERVAL_SECONDS = max(30, int(os.environ.get("MEMORY_RECLAIM_INTERVAL_SECONDS", "120")))
 US_RESIDENTIAL_TARGET = int(os.environ.get("US_RESIDENTIAL_TARGET", "20"))
 US_RESIDENTIAL_COUNTRY_SHORT = os.environ.get("US_RESIDENTIAL_COUNTRY_SHORT", "US").upper()
 OPENVPN_TEST_TIMEOUT_SECONDS = int(os.environ.get("OPENVPN_TEST_TIMEOUT_SECONDS", "35"))
@@ -97,6 +101,98 @@ auto_replenish_in_progress = False
 last_auto_replenish_at = 0.0
 anti_disconnect_lock = threading.Lock()
 anti_disconnect_in_progress = False
+
+_libc = None
+try:
+    import ctypes
+    if sys.platform.startswith("linux"):
+        _libc = ctypes.CDLL("libc.so.6")
+except Exception:
+    _libc = None
+
+def release_memory() -> bool:
+    """Run Python garbage collection and ask glibc to return freed heap arenas to the OS."""
+    gc.collect()
+    if _libc is not None:
+        try:
+            return bool(_libc.malloc_trim(0))
+        except Exception:
+            pass
+    return False
+
+def prune_expired_sessions() -> None:
+    now = time.time()
+    with lock:
+        expired = [tok for tok, exp in active_sessions.items() if now > exp]
+        for tok in expired:
+            active_sessions.pop(tok, None)
+
+def memory_reclaim_loop() -> None:
+    while True:
+        time.sleep(MEMORY_RECLAIM_INTERVAL_SECONDS)
+        try:
+            prune_expired_sessions()
+            release_memory()
+        except Exception as exc:
+            print(f"[内存回收] 定期释放内存异常: {exc}", flush=True)
+
+def get_node_config_text(node: dict[str, Any]) -> str:
+    text = node.get("config_text")
+    if text:
+        return str(text)
+    config_file = node.get("config_file")
+    if config_file:
+        path = Path(str(config_file))
+        if path.exists():
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+    return ""
+
+def ensure_node_config_file(node: dict[str, Any]) -> Path:
+    config_file = str(node.get("config_file") or "").strip()
+    if not config_file:
+        raise RuntimeError("Node config_file path is missing")
+    config_path = Path(config_file)
+    if config_path.exists() and config_path.stat().st_size > 0:
+        return config_path
+    config_text = node.get("config_text") or ""
+    if not config_text:
+        raise RuntimeError(f"OpenVPN config file missing: {config_path}")
+    CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+    config_path.write_text(str(config_text), encoding="utf-8")
+    return config_path
+
+def migrate_nodes_file_strip_config_text() -> None:
+    """Migrate legacy nodes.json by moving inline config_text to CONFIG_DIR/*.ovpn files."""
+    if not NODES_FILE.exists():
+        return
+    with lock:
+        nodes = read_json(NODES_FILE, [])
+        if not isinstance(nodes, list) or not nodes:
+            return
+        changed = False
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            cfg_text = n.pop("config_text", None)
+            if cfg_text is not None:
+                changed = True
+                cfg_file = n.get("config_file")
+                if cfg_file and cfg_text:
+                    cfg_path = Path(str(cfg_file))
+                    if not cfg_path.exists():
+                        try:
+                            cfg_path.write_text(str(cfg_text), encoding="utf-8")
+                        except OSError:
+                            pass
+        if changed:
+            write_json(NODES_FILE, nodes)
+            print(f"[内存优化] 已将 {len(nodes)} 个节点的配置精简出 nodes.json，释放内存占用。", flush=True)
+    if changed:
+        release_memory()
 
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(exist_ok=True)
@@ -552,10 +648,20 @@ def fetch_api_text_with_deadline(
     raise value
 
 def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
-    lines = [line for line in text.splitlines() if line and not line.startswith("*")]
-    if lines and lines[0].startswith("#"):
-        lines[0] = lines[0][1:]
-    return list(csv.DictReader(lines))
+    filtered = io.StringIO()
+    first = True
+    for line in io.StringIO(text):
+        stripped = line.rstrip("\r\n")
+        if not stripped or stripped.startswith("*"):
+            continue
+        if first:
+            if stripped.startswith("#"):
+                stripped = stripped[1:]
+            first = False
+        filtered.write(stripped)
+        filtered.write("\n")
+    filtered.seek(0)
+    return list(csv.DictReader(filtered))
 
 def decode_config(encoded: str) -> str:
     return snapshot_utils.decode_config(encoded)
@@ -629,8 +735,11 @@ def read_snapshot_file(path: Path) -> str:
         raise ValueError(f"本地快照大小无效: {size}")
     return path.read_bytes().decode("utf-8", errors="strict")
 
-def cache_api_snapshot(text: str, source: str) -> None:
-    validated_rows = snapshot_utils.parse_and_validate_snapshot(text, max_rows=MAX_SCAN_ROWS)
+def cache_api_snapshot(text: str, source: str, row_count: Optional[int] = None) -> None:
+    if row_count is None:
+        validated_rows = snapshot_utils.parse_and_validate_snapshot(text, max_rows=MAX_SCAN_ROWS)
+        row_count = len(validated_rows)
+        del validated_rows
     encoded = text.encode("utf-8")
     with lock:
         DATA_DIR.mkdir(exist_ok=True, parents=True)
@@ -642,11 +751,12 @@ def cache_api_snapshot(text: str, source: str) -> None:
             {
                 "source": source,
                 "cached_at": time.time(),
-                "row_count": len(validated_rows),
+                "row_count": row_count,
                 "byte_count": len(encoded),
                 "sha256": hashlib.sha256(encoded).hexdigest(),
             },
         )
+    del encoded
 
 def read_mirror_freshness() -> tuple[float, str]:
     if not MIRROR_META_URL:
@@ -717,9 +827,10 @@ def fetch_candidates() -> list[dict[str, Any]]:
 
             if url.startswith("https://"):
                 try:
-                    cache_api_snapshot(api_text, source_name)
+                    cache_api_snapshot(api_text, source_name, row_count=len(candidates))
                 except Exception as cache_err:
                     print(f"[fetch_candidates] 写入本地快照缓存失败: {cache_err}", flush=True)
+            del api_text, rows
 
             mirror_generated_at = 0.0
             mirror_freshness = ""
@@ -765,9 +876,10 @@ def fetch_candidates() -> list[dict[str, Any]]:
                 raise ValueError("本地快照没有未被屏蔽的候选节点")
             if source_name == "bundled_initial" and not API_CACHE_FILE.exists():
                 try:
-                    cache_api_snapshot(api_text, source_name)
+                    cache_api_snapshot(api_text, source_name, row_count=len(candidates))
                 except Exception:
                     pass
+            del api_text, rows
             set_state(
                 last_fetch_at=time.time(),
                 last_fetch_status="cached",
@@ -875,13 +987,23 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
     return command
 
 def stop_process(process: Optional[subprocess.Popen[str]]) -> None:
-    if process is None or process.poll() is not None:
+    if process is None:
         return
-    process.terminate()
-    try:
-        process.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        process.kill()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                pass
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except Exception:
+            pass
 
 def kill_existing_openvpn_processes() -> None:
     if not sys.platform.startswith("linux"):
@@ -1023,25 +1145,10 @@ def cleanup_policy_routing() -> None:
 def stop_active_openvpn() -> None:
     global active_openvpn_process, active_openvpn_node_id
     cleanup_policy_routing()
-    config_to_delete = None
-    if active_openvpn_node_id:
-        nodes = read_json(NODES_FILE, [])
-        node = next((item for item in nodes if item.get("id") == active_openvpn_node_id), None)
-        if node:
-            config_to_delete = node.get("config_file")
-            
     stop_process(active_openvpn_process)
     active_openvpn_process = None
     active_openvpn_node_id = ""
     kill_existing_openvpn_processes()
-    
-    if config_to_delete:
-        try:
-            path = Path(config_to_delete)
-            if path.exists():
-                path.unlink()
-        except Exception:
-            pass
 
 def active_openvpn_running() -> bool:
     return active_openvpn_process is not None and active_openvpn_process.poll() is None
@@ -1221,15 +1328,27 @@ def merge_and_save_candidates(candidates: list[dict[str, Any]]) -> list[dict[str
         if len(merged) > 1000:
             merged = merged[:1000]
 
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        keep_config_names: set[str] = set()
         for n in merged:
             config_path = Path(n["config_file"])
-            if not config_path.exists():
+            keep_config_names.add(config_path.name)
+            cfg_text = n.pop("config_text", None)
+            if cfg_text and not config_path.exists():
                 try:
-                    config_path.write_text(n["config_text"], encoding="utf-8")
+                    config_path.write_text(cfg_text, encoding="utf-8")
                 except Exception:
                     pass
 
+        try:
+            for existing_cfg in CONFIG_DIR.glob("*.ovpn"):
+                if existing_cfg.name not in keep_config_names:
+                    existing_cfg.unlink()
+        except Exception:
+            pass
+
         write_json(NODES_FILE, merged)
+        release_memory()
         return merged
 
 def extract_node_location_key(node: dict[str, Any]) -> str:
@@ -1442,16 +1561,14 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         if not node:
             raise ValueError(f"Node not found: {node_id}")
         config_file = str(node["config_file"])
-        config_text = node.get("config_text") or ""
+        config_text = get_node_config_text(node)
         h = str(node.get("remote_host") or node.get("ip"))
         p = parse_int(node.get("remote_port"))
         fallback_ping = parse_int(node.get("ping"))
         proto = str(node.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
 
-    temp_path = Path(config_file)
     try:
-        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-        temp_path.write_text(config_text, encoding="utf-8")
+        ensure_node_config_file({"config_file": config_file, "config_text": config_text})
     except Exception as e:
         raise RuntimeError(f"Failed to write temp config file: {e}")
 
@@ -1467,12 +1584,6 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
 
     lat_thread.join(timeout=1.5)
     latency = lat_box[0]
-
-    try:
-        if temp_path.exists():
-            temp_path.unlink()
-    except Exception:
-        pass
 
     temp_node = {
         "id": node_id,
@@ -1521,16 +1632,14 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         idx, n_info = args
         node_id = n_info["id"]
         config_file = n_info["config_file"]
-        config_text = n_info.get("config_text") or ""
+        config_text = get_node_config_text(n_info)
         h = str(n_info.get("remote_host") or n_info.get("ip"))
         p = parse_int(n_info.get("remote_port"))
         fallback_ping = parse_int(n_info.get("ping"))
         proto = str(n_info.get("proto") or ("tcp" if vpn_utils.is_config_tcp(config_text) else "udp")).lower()
 
-        temp_path = Path(config_file)
         try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
+            ensure_node_config_file({"config_file": config_file, "config_text": config_text})
         except Exception:
             pass
 
@@ -1543,12 +1652,6 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
 
         lat_thread.join(timeout=1.5)
         latency = lat_box[0]
-
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except Exception:
-            pass
             
         return {
             "id": node_id,
@@ -1567,7 +1670,8 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         }
 
     updated_nodes_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(to_test))) as executor:
+    worker_count = min(NODE_TEST_CONCURRENCY, max(1, len(to_test)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {executor.submit(test_worker, (idx, n)): n["id"] for idx, n in enumerate(to_test)}
         for future in concurrent.futures.as_completed(futures):
             nid = futures[future]
@@ -1598,6 +1702,7 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         sorted_nodes = sort_all_nodes(current_nodes)
         write_json(NODES_FILE, sorted_nodes)
         
+    release_memory()
     return list(updated_nodes_map.values())
 
 def try_connect_and_verify(node_id: str) -> bool:
@@ -1979,21 +2084,14 @@ def connect_node(node_id: str, update_location_lock: bool = False) -> str:
         stop_active_openvpn()
 
         set_state(active_node_latency="写入配置", last_check_message="正在写入 OpenVPN 节点配置文件...")
-        config_path = Path(node["config_file"])
         try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            config_path.write_text(node.get("config_text") or "", encoding="utf-8")
+            config_path = ensure_node_config_file(node)
         except Exception as e:
             raise RuntimeError(f"Failed to write configuration: {e}")
 
         set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
-        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
+        ok, message, process = run_openvpn_until_ready(str(config_path), keep_alive=True, route_nopull=True)
         if not ok or process is None:
-            try:
-                if config_path.exists():
-                    config_path.unlink()
-            except Exception:
-                pass
             node["probe_status"] = "unavailable"
             node["probe_message"] = message
             for item in nodes:
@@ -2094,8 +2192,6 @@ def maintain_valid_nodes(force: bool = False) -> str:
             candidates = []
 
         if not candidates:
-            is_connecting = False
-            maintain_nodes_lock.release()
             return "没有拉取到新节点"
 
         location_lock = get_location_lock()
@@ -2118,6 +2214,7 @@ def maintain_valid_nodes(force: bool = False) -> str:
             )
 
         merged = merge_and_save_candidates(candidates)
+        del candidates
 
         # Test the first 10 non-active nodes from the new list
         with lock:
@@ -2165,7 +2262,7 @@ def maintain_valid_nodes(force: bool = False) -> str:
 
         valid_nodes_count = len([n for n in merged if n.get("probe_status") == "available"])
         tested_count = len(to_test_ids)
-        message = f"成功获取 {len(candidates)} 个候选节点，完成前 {tested_count} 个节点连通性检测（可用 {valid_nodes_count} 个）。"
+        message = f"成功获取 {tested_count} 个待测节点，完成连通性检测（当前可用 {valid_nodes_count} 个）。"
         set_state(
             last_check_at=time.time(),
             last_check_message=message,
@@ -2173,12 +2270,11 @@ def maintain_valid_nodes(force: bool = False) -> str:
             valid_nodes=valid_nodes_count,
             us_residential_nodes=count_available_target_us_residential_nodes(merged),
         )
-        maintain_nodes_lock.release()
         return message
-    except Exception as e:
+    finally:
         is_connecting = False
         maintain_nodes_lock.release()
-        raise e
+        release_memory()
 
 
 def collector_loop() -> None:
@@ -4944,28 +5040,37 @@ def background_proxy_checker() -> None:
 
 def active_node_pinger() -> None:
     global active_openvpn_node_id, is_connecting
+    cached_node_info: tuple[str, str, int, int] = ("", "", 0, 0)
     while True:
         try:
-            if active_openvpn_running() and active_openvpn_node_id:
-                nodes = read_json(NODES_FILE, [])
-                node = next((n for n in nodes if n.get("id") == active_openvpn_node_id), None)
-                if node:
-                    ip = node.get("ip") or node.get("remote_host")
-                    port = parse_int(node.get("remote_port"))
-                    fallback = parse_int(node.get("ping"))
-                    if ip:
-                        latency = vpn_utils.ping_latency_ms(ip, port, fallback)
-                        if latency > 0:
-                            set_state(active_node_latency=f"{latency} ms")
-                        else:
-                            set_state(active_node_latency="检测超时")
+            cur_id = active_openvpn_node_id
+            if active_openvpn_running() and cur_id:
+                if cached_node_info[0] != cur_id:
+                    nodes = read_json(NODES_FILE, [])
+                    node = next((n for n in nodes if n.get("id") == cur_id), None)
+                    if node:
+                        cached_node_info = (
+                            cur_id,
+                            str(node.get("ip") or node.get("remote_host") or ""),
+                            parse_int(node.get("remote_port")),
+                            parse_int(node.get("ping")),
+                        )
+                    else:
+                        cached_node_info = ("", "", 0, 0)
+                _, ip, port, fallback = cached_node_info
+                if ip:
+                    latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+                    if latency > 0:
+                        set_state(active_node_latency=f"{latency} ms")
                     else:
                         set_state(active_node_latency="检测超时")
                 else:
                     set_state(active_node_latency="检测超时")
             elif is_connecting:
+                cached_node_info = ("", "", 0, 0)
                 set_state(active_node_latency="测试中...")
             else:
+                cached_node_info = ("", "", 0, 0)
                 set_state(active_node_latency="无活动连接")
         except Exception as e:
             print(f"[ERROR] active_node_pinger error: {e}", flush=True)
@@ -5117,8 +5222,9 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 nodes = read_json(NODES_FILE, [])
                 node = next((n for n in nodes if Path(n.get("config_file", "")).name == filename), None)
-            if node and node.get("config_text"):
-                self.send_bytes(node["config_text"].encode("utf-8"), "application/x-openvpn-profile")
+            cfg_text = get_node_config_text(node) if node else ""
+            if cfg_text:
+                self.send_bytes(cfg_text.encode("utf-8"), "application/x-openvpn-profile")
             else:
                 self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         else:
@@ -5422,6 +5528,7 @@ class Tee:
 
 def main() -> None:
     ensure_dirs()
+    migrate_nodes_file_strip_config_text()
     kill_existing_openvpn_processes()
     previous_state = read_json(STATE_FILE, {})
     
@@ -5486,6 +5593,7 @@ def main() -> None:
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
+    threading.Thread(target=memory_reclaim_loop, daemon=True).start()
     
     ui_cfg = load_ui_config()
     ui_host = ui_cfg.get("host", UI_HOST)
