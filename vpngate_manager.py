@@ -56,8 +56,8 @@ FETCH_INTERVAL_SECONDS = int(os.environ.get("FETCH_INTERVAL_SECONDS", "960"))
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "960"))
 TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "3"))
 MAX_SCAN_ROWS = int(os.environ.get("MAX_SCAN_ROWS", "1000"))
-API_FETCH_TIMEOUT_SECONDS = int(os.environ.get("API_FETCH_TIMEOUT_SECONDS", "10"))
-API_SOURCE_DEADLINE_SECONDS = int(os.environ.get("API_SOURCE_DEADLINE_SECONDS", "6"))
+API_FETCH_TIMEOUT_SECONDS = int(os.environ.get("API_FETCH_TIMEOUT_SECONDS", "12"))
+API_SOURCE_DEADLINE_SECONDS = int(os.environ.get("API_SOURCE_DEADLINE_SECONDS", "12"))
 NODE_TEST_BATCH_SIZE = int(os.environ.get("NODE_TEST_BATCH_SIZE", "20"))
 NODE_TEST_CONCURRENCY = max(1, int(os.environ.get("NODE_TEST_CONCURRENCY", "5")))
 MEMORY_RECLAIM_INTERVAL_SECONDS = max(30, int(os.environ.get("MEMORY_RECLAIM_INTERVAL_SECONDS", "120")))
@@ -136,6 +136,39 @@ def memory_reclaim_loop() -> None:
         except Exception as exc:
             print(f"[内存回收] 定期释放内存异常: {exc}", flush=True)
 
+_LEGACY_OPENVPN_UNSUPPORTED_RE = re.compile(
+    r"^(\s*)(data-ciphers(?:-fallback)?)\b(.*)$",
+    re.IGNORECASE,
+)
+
+def sanitize_openvpn_config_text(config_text: str, version: Optional[float] = None) -> str:
+    """Strip/comment OpenVPN 2.5+ only directives when running on OpenVPN < 2.5."""
+    ver = get_openvpn_version() if version is None else version
+    if ver >= 2.5 or not config_text:
+        return config_text
+    changed = False
+    out_lines: list[str] = []
+    for line in config_text.splitlines(keepends=True):
+        if _LEGACY_OPENVPN_UNSUPPORTED_RE.match(line):
+            out_lines.append("# " + line)
+            changed = True
+        else:
+            out_lines.append(line)
+    return "".join(out_lines) if changed else config_text
+
+def ensure_openvpn_config_compatible(config_path: Path, version: Optional[float] = None) -> None:
+    """Rewrite an existing .ovpn file in place if it contains directives unsupported by OpenVPN < 2.5."""
+    ver = get_openvpn_version() if version is None else version
+    if ver >= 2.5 or not config_path.exists():
+        return
+    try:
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+        sanitized = sanitize_openvpn_config_text(raw, version=ver)
+        if sanitized != raw:
+            config_path.write_text(sanitized, encoding="utf-8")
+    except OSError:
+        pass
+
 def get_node_config_text(node: dict[str, Any]) -> str:
     text = node.get("config_text")
     if text:
@@ -156,12 +189,13 @@ def ensure_node_config_file(node: dict[str, Any]) -> Path:
         raise RuntimeError("Node config_file path is missing")
     config_path = Path(config_file)
     if config_path.exists() and config_path.stat().st_size > 0:
+        ensure_openvpn_config_compatible(config_path)
         return config_path
     config_text = node.get("config_text") or ""
     if not config_text:
         raise RuntimeError(f"OpenVPN config file missing: {config_path}")
     CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-    config_path.write_text(str(config_text), encoding="utf-8")
+    config_path.write_text(sanitize_openvpn_config_text(str(config_text)), encoding="utf-8")
     return config_path
 
 def migrate_nodes_file_strip_config_text() -> None:
@@ -185,7 +219,7 @@ def migrate_nodes_file_strip_config_text() -> None:
                     cfg_path = Path(str(cfg_file))
                     if not cfg_path.exists():
                         try:
-                            cfg_path.write_text(str(cfg_text), encoding="utf-8")
+                            cfg_path.write_text(sanitize_openvpn_config_text(str(cfg_text)), encoding="utf-8")
                         except OSError:
                             pass
         if changed:
@@ -967,6 +1001,7 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
     if version >= 2.5:
         command.extend(["--data-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
     else:
+        ensure_openvpn_config_compatible(Path(config_file), version=version)
         command.extend(["--ncp-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
 
     command.extend(["--verb", "3"])
@@ -1336,9 +1371,11 @@ def merge_and_save_candidates(candidates: list[dict[str, Any]]) -> list[dict[str
             cfg_text = n.pop("config_text", None)
             if cfg_text and not config_path.exists():
                 try:
-                    config_path.write_text(cfg_text, encoding="utf-8")
+                    config_path.write_text(sanitize_openvpn_config_text(cfg_text), encoding="utf-8")
                 except Exception:
                     pass
+            elif config_path.exists():
+                ensure_openvpn_config_compatible(config_path)
 
         try:
             for existing_cfg in CONFIG_DIR.glob("*.ovpn"):
