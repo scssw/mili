@@ -23,7 +23,7 @@ Bilingual: [中文](#中文) | [English](#english)
 在您的 **Debian 11+ / Ubuntu 20.04+** VPS 机器上，复制并运行以下一行指令即可完成自动安装部署：
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/scssw/mili/refs/heads/main/install.sh)
 ```
 
 ---
@@ -52,7 +52,7 @@ sudo apt-get update && sudo apt-get install -y curl ca-certificates
 ##### 2. Debian 系统兼容运行方法
 安装脚本已原生支持 Debian 11 或更高版本，无需再用 `sed` 修改系统类型判断。直接运行一键安装命令即可：
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/scssw/mili/refs/heads/main/install.sh)
 ```
 
 ##### 3. 包管理器被占用（Apt 锁冲突报错解决）
@@ -128,7 +128,7 @@ sudo apt-get update
 To install and deploy AimiliVPN on your **Debian 11+ / Ubuntu 20.04+** server, copy and paste the following command:
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/scssw/mili/refs/heads/main/install.sh)
 ```
 
 ---
@@ -157,7 +157,7 @@ sudo apt-get update && sudo apt-get install -y curl ca-certificates
 ##### 2. Debian Support
 The installer now supports Debian 11 or newer directly. No `sed` patch is required:
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/scssw/mili/refs/heads/main/install.sh)
 ```
 
 ##### 3. Package Manager Locked (`apt`/`dpkg` Lock Errors)

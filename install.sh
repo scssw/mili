@@ -105,30 +105,67 @@ if [ "${MEM_TOTAL_KB:-0}" -gt 0 ] && [ "${MEM_TOTAL_KB:-0}" -lt 1048576 ] && [ "
     fi
 fi
 
-# 4. Clone or pull the repository
+# 4. Clone or pull the repository (supports both fresh install and in-place upgrade)
 INSTALL_DIR="/opt/aimilivpn"
+IS_UPGRADE=false
+if [ -d "${INSTALL_DIR}" ] && [ -f "${INSTALL_DIR}/vpngate_manager.py" ]; then
+    IS_UPGRADE=true
+fi
+
 echo -e "\n${YELLOW}[2/4] 正在从 GitHub 部署源代码到 ${INSTALL_DIR}...${PLAIN}"
+if [ "$IS_UPGRADE" = "true" ]; then
+    echo -e "  -> ${BLUE}检测到已安装 AimiliVPN，即将执行无损升级（保留账号密码、节点池与多端口配置）...${PLAIN}"
+fi
+
 if [ -f "${INSTALL_DIR}/.local_dev" ]; then
     echo -e "${GREEN}检测到本地开发模式 (.local_dev)，跳过 git pull/reset 保持本地修改。${PLAIN}"
 else
     if [ -d "${INSTALL_DIR}" ]; then
-        echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在更新并强制覆盖本地源码..."
-        cd "${INSTALL_DIR}"
-        git fetch --all || true
-        BRANCH="main"
-        if git rev-parse --verify origin/main >/dev/null 2>&1; then
+        if [ -d "${INSTALL_DIR}/.git" ]; then
+            echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在同步远程仓库 ${GITHUB_URL} 并覆盖源码..."
+            cd "${INSTALL_DIR}"
+            git remote set-url origin "${GITHUB_URL}" 2>/dev/null || git remote add origin "${GITHUB_URL}" 2>/dev/null || true
+            git fetch --all --prune || true
             BRANCH="main"
-        elif git rev-parse --verify origin/master >/dev/null 2>&1; then
-            BRANCH="master"
-        fi
-        echo -e "  -> 正在强制重置本地源码至 origin/${BRANCH} ..."
-        if git reset --hard "origin/${BRANCH}"; then
-            echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
-        else
-            if git pull; then
+            if git rev-parse --verify origin/main >/dev/null 2>&1; then
+                BRANCH="main"
+            elif git rev-parse --verify origin/master >/dev/null 2>&1; then
+                BRANCH="master"
+            fi
+            echo -e "  -> 正在强制重置本地源码至 origin/${BRANCH} ..."
+            if git reset --hard "origin/${BRANCH}"; then
+                find "${INSTALL_DIR}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
                 echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
             else
-                echo -e "${YELLOW}  -> 警告: git pull/reset 失败，将保留当前本地源码并继续安装。${PLAIN}"
+                if git pull; then
+                    find "${INSTALL_DIR}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+                    echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
+                else
+                    echo -e "${YELLOW}  -> 警告: git pull/reset 失败，将保留当前本地源码并继续安装。${PLAIN}"
+                fi
+            fi
+        else
+            echo -e "  -> 检测到非 Git 安装目录，正在备份配置数据并重新拉取 ${GITHUB_URL} ..."
+            BACKUP_DIR=$(mktemp -d)
+            if [ -d "${INSTALL_DIR}/vpngate_data" ]; then
+                cp -a "${INSTALL_DIR}/vpngate_data" "${BACKUP_DIR}/vpngate_data"
+            fi
+            rm -rf "${INSTALL_DIR}"
+            if git clone "${GITHUB_URL}" "${INSTALL_DIR}"; then
+                if [ -d "${BACKUP_DIR}/vpngate_data" ]; then
+                    rm -rf "${INSTALL_DIR}/vpngate_data"
+                    cp -a "${BACKUP_DIR}/vpngate_data" "${INSTALL_DIR}/vpngate_data"
+                fi
+                rm -rf "${BACKUP_DIR}"
+                echo -e "${GREEN}  -> 重新拉取并恢复配置成功！${PLAIN}"
+            else
+                if [ -d "${BACKUP_DIR}/vpngate_data" ]; then
+                    mkdir -p "${INSTALL_DIR}"
+                    cp -a "${BACKUP_DIR}/vpngate_data" "${INSTALL_DIR}/vpngate_data"
+                fi
+                rm -rf "${BACKUP_DIR}"
+                echo -e "${RED}  -> 错误: 无法克隆仓库 ${GITHUB_URL}，请检查网络！${PLAIN}"
+                exit 1
             fi
         fi
     else
@@ -452,6 +489,28 @@ def print_status():
     else:
         print_line(format_line("节点状态", "无活动连接"))
     print_line()
+    slots = state.get("slots") or []
+    if isinstance(slots, list) and len(slots) > 1:
+        print_line("【多本地节点端口】")
+        for s in slots:
+            s_name = s.get("name") or f"节点{s.get('index', '')}"
+            s_port = s.get("port", 7928)
+            s_tun = s.get("tun_dev", "tun0")
+            s_listen = check_port_listening(int(s_port))
+            s_ip = s.get("proxy_ip", "-")
+            s_ok = s.get("proxy_ok")
+            if s.get("is_connecting"):
+                s_stat = f"{yellow}[连接中]{reset}"
+            elif s_ok and s_ip and s_ip != "-":
+                s_stat = f"{green}[在线] 出口: {s_ip}{reset}"
+            elif s.get("active_openvpn_node_id"):
+                s_stat = f"{yellow}[已连/待测]{reset}"
+            elif s_listen:
+                s_stat = f"{yellow}[未连接节点]{reset}"
+            else:
+                s_stat = f"{red}[未监听]{reset}"
+            print_line(format_line(f"{s_name} (:{s_port}/{s_tun})", s_stat))
+        print_line()
     print_line("【使用方法】")
     print_line(f"  export http_proxy=socks5://127.0.0.1:7928")
     print_line(f"  export https_proxy=socks5://127.0.0.1:7928")
@@ -1044,16 +1103,36 @@ PUBLIC_IP=$(curl -s --max-time 3 https://api.ipify.org || curl -s --max-time 3 h
 echo -n "$PUBLIC_IP" > "${INSTALL_DIR}/vpngate_data/public_ip.txt"
 
 echo -e "\n${GREEN}==========================================================${PLAIN}"
-echo -e "${GREEN}             AimiliVPN 源码一键部署已完成！${PLAIN}"
+if [ "$IS_UPGRADE" = "true" ]; then
+    echo -e "${GREEN}          AimiliVPN 源码一键升级已完成！${PLAIN}"
+else
+    echo -e "${GREEN}          AimiliVPN 源码一键部署已完成！${PLAIN}"
+fi
 echo -e "${GREEN}==========================================================${PLAIN}"
 echo -e "  * 网页控制面板:  ${BLUE}http://${PUBLIC_IP}:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
 echo -e "  * 网页管理账号:  ${YELLOW}${USERNAME}${PLAIN}"
 echo -e "  * 网页管理密码:  ${YELLOW}${PASSWORD}${PLAIN}"
-echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}http://127.0.0.1:7928/${PLAIN}"
+SLOTS_INFO=$(python3 -c "
+import json, os
+p = '${INSTALL_DIR}/vpngate_data/slots.json'
+if os.path.exists(p):
+    try:
+        items = json.load(open(p, encoding='utf-8'))
+        if isinstance(items, list) and items:
+            print(', '.join(f\"{x.get('name', '节点')} (:{x.get('port', 7928)})\" for x in items))
+    except Exception:
+        pass
+" 2>/dev/null || echo "")
+if [ -n "$SLOTS_INFO" ]; then
+    echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}${SLOTS_INFO}${PLAIN}"
+else
+    echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}http://127.0.0.1:7928/${PLAIN}"
+fi
 echo -e " --------------------------------------------------------"
 echo -e "  * 快速状态指令:   ${YELLOW}ml status${PLAIN}  或  ${YELLOW}ml${PLAIN}"
 echo -e "  * 查看实时日志:   ${YELLOW}ml logs${PLAIN}"
 echo -e "  * 停止服务:       ${YELLOW}ml stop${PLAIN}"
 echo -e "  * 重启服务:       ${YELLOW}ml restart${PLAIN}"
+echo -e "  * 一键升级指令:   ${YELLOW}bash <(curl -Ls https://raw.githubusercontent.com/scssw/mili/refs/heads/main/install.sh)${PLAIN}"
 echo -e "=========================================================="
 echo
