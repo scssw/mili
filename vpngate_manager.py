@@ -4730,11 +4730,18 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </main>
 <script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]));
+const base=p=>(p||"").split(/[\\/]/).pop();
+function time(ts){return ts?new Date(ts*1000).toLocaleString():"从未"}
+function speed(v){return v?`${(v*8/1000/1000).toFixed(1)} Mbps`:"-"}
+
 let nodes=[], state={}, slots=[], testingNodeIds = new Set();
 let currentPage = 1;
 const pageSize = 11;
 let currentPageNodes = [];
 let loadSeq = 0;
+let pollInterval = null;
 
 function getInitialSlotId() {
   try {
@@ -4831,26 +4838,28 @@ function renderSlotTabs() {
 }
 
 // Keyboard navigation for top slot tablist
-$("slot_tabs").addEventListener("keydown", (e) => {
-  const tabs = Array.from($("slot_tabs").querySelectorAll('[role="tab"]'));
-  if (!tabs.length) return;
-  const idx = tabs.indexOf(document.activeElement);
-  if (idx === -1) return;
-  let nextIdx = -1;
-  if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-  else if (e.key === "Home") nextIdx = 0;
-  else if (e.key === "End") nextIdx = tabs.length - 1;
-  if (nextIdx !== -1) {
-    e.preventDefault();
-    const target = tabs[nextIdx];
-    target.focus();
-    const sid = target.getAttribute("data-slot-id");
-    if (sid && sid !== currentSlotId) {
-      switchSlot(sid);
+if ($("slot_tabs")) {
+  $("slot_tabs").addEventListener("keydown", (e) => {
+    const tabs = Array.from($("slot_tabs").querySelectorAll('[role="tab"]'));
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx !== -1) {
+      e.preventDefault();
+      const target = tabs[nextIdx];
+      target.focus();
+      const sid = target.getAttribute("data-slot-id");
+      if (sid && sid !== currentSlotId) {
+        switchSlot(sid);
+      }
     }
-  }
-});
+  });
+}
 
 async function switchSlot(slotId) {
   if (!slotId || slotId === currentSlotId) return;
@@ -4992,12 +5001,6 @@ async function deleteSlot(slotId, slotName, port) {
     alert("删除节点请求失败");
   }
 }
-
-const $=id=>document.getElementById(id);
-const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]));
-const base=p=>(p||"").split(/[\\/]/).pop();
-function time(ts){return ts?new Date(ts*1000).toLocaleString():"从未"}
-function speed(v){return v?`${(v*8/1000/1000).toFixed(1)} Mbps`:"-"}
 
 const translateQuality = q => {
   const dict = {"normal": "普通", "proxy": "代理", "datacenter": "数据中心", "mobile": "移动端"};
@@ -5494,8 +5497,6 @@ async function testNode(btn, id, event){
     render();
   }
 }
-
-let pollInterval = null;
 
 function startConnectionPolling() {
   if (pollInterval) clearInterval(pollInterval);
